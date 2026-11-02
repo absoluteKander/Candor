@@ -12,7 +12,6 @@
 //! source recommends one, that source's result is discarded rather than
 //! downgraded.
 
-use std::net::TcpStream;
 
 use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::TokioResolver;
@@ -196,23 +195,35 @@ async fn provider_autoconfig(domain: &str) -> Option<ServerSettings> {
         .flatten()
 }
 
+const AUTOCONFIG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn fetch_provider_autoconfig(domain: &str) -> Option<ServerSettings> {
     let urls = [
         format!("https://autoconfig.{domain}/mail/config-v1.1.xml"),
         format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml"),
     ];
-    for url in urls {
-        let Ok(mut response) = ureq::get(&url).call() else {
-            continue;
-        };
-        let Ok(body) = response.body_mut().read_to_string() else {
-            continue;
-        };
-        if let Some(settings) = parse_autoconfig_xml(&body) {
-            return Some(settings);
-        }
-    }
-    None
+    urls.iter()
+        .filter_map(|url| fetch_autoconfig_body(url, AUTOCONFIG_TIMEOUT))
+        .find_map(|body| parse_autoconfig_xml(&body))
+}
+
+/// HTTPS only, and no more than two redirects. The response decides where
+/// your password gets sent, so it has to come from someone who holds a
+/// valid certificate for the account's own domain — which is exactly
+/// what TLS verification proves, and what a plain-HTTP fetch (or a
+/// redirect down to one) throws away, letting anyone on the network
+/// substitute their own server settings. The timeout bounds a server that
+/// accepts the connection and then goes quiet; `ureq`'s default is none.
+fn fetch_autoconfig_body(url: &str, timeout: std::time::Duration) -> Option<String> {
+    let mut response = ureq::get(url)
+        .config()
+        .https_only(true)
+        .max_redirects(2)
+        .timeout_global(Some(timeout))
+        .build()
+        .call()
+        .ok()?;
+    response.body_mut().read_to_string().ok()
 }
 
 fn parse_autoconfig_xml(xml: &str) -> Option<ServerSettings> {
@@ -251,16 +262,16 @@ fn socket_type_to_security(socket_type: &str) -> Option<Security> {
 async fn dns_srv(domain: &str) -> Option<ServerSettings> {
     let resolver = TokioResolver::builder_tokio().ok()?.build().ok()?;
 
-    let imap = match srv_lookup(&resolver, &format!("_imaps._tcp.{domain}.")).await {
+    let imap = match srv_lookup(&resolver, &format!("_imaps._tcp.{domain}."), domain).await {
         Some((host, port)) => Some((host, port, Security::ImplicitTls)),
-        None => srv_lookup(&resolver, &format!("_imap._tcp.{domain}."))
+        None => srv_lookup(&resolver, &format!("_imap._tcp.{domain}."), domain)
             .await
             .map(|(host, port)| (host, port, Security::StartTls)),
     }?;
 
-    let smtp = match srv_lookup(&resolver, &format!("_submissions._tcp.{domain}.")).await {
+    let smtp = match srv_lookup(&resolver, &format!("_submissions._tcp.{domain}."), domain).await {
         Some((host, port)) => Some((host, port, Security::ImplicitTls)),
-        None => srv_lookup(&resolver, &format!("_submission._tcp.{domain}."))
+        None => srv_lookup(&resolver, &format!("_submission._tcp.{domain}."), domain)
             .await
             .map(|(host, port)| (host, port, Security::StartTls)),
     }?;
@@ -275,19 +286,58 @@ async fn dns_srv(domain: &str) -> Option<ServerSettings> {
     })
 }
 
-async fn srv_lookup(resolver: &TokioResolver, name: &str) -> Option<(String, u16)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SrvAnswer {
+    priority: u16,
+    weight: u16,
+    host: String,
+    port: u16,
+}
+
+/// Whether `host` is `domain` itself or a subdomain of it. Compared on
+/// whole labels: `evil-example.com` and `example.com.evil.net` are not
+/// in `example.com`, though a bare suffix test would accept the first.
+pub(crate) fn host_in_domain(host: &str, domain: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// Picks the record RFC 2782 says to try first (lowest priority, then
+/// highest weight) — but only among targets inside the account's own
+/// domain. SRV answers arrive over unauthenticated DNS, so anyone able to
+/// forge one could name *their* server, which would present a perfectly
+/// valid certificate for its own name, and then receive the user's
+/// password at login. A legitimate setup that hosts mail elsewhere has
+/// another way in (the provider's HTTPS autoconfig, the built-in table,
+/// or entering the settings by hand); an unverifiable DNS answer is not
+/// trusted to redirect credentials.
+fn best_in_domain_srv(answers: Vec<SrvAnswer>, domain: &str) -> Option<(String, u16)> {
+    answers
+        .into_iter()
+        .filter(|a| host_in_domain(&a.host, domain))
+        .min_by_key(|a| (a.priority, std::cmp::Reverse(a.weight)))
+        .map(|a| (a.host, a.port))
+}
+
+async fn srv_lookup(resolver: &TokioResolver, name: &str, domain: &str) -> Option<(String, u16)> {
     let lookup = resolver.lookup(name, RecordType::SRV).await.ok()?;
-    lookup.answers().iter().find_map(|record| {
-        let RData::SRV(srv) = &record.data else {
-            return None;
-        };
-        let host = srv.target.to_string().trim_end_matches('.').to_string();
-        if host.is_empty() {
-            // A target of "." means the service is explicitly unavailable.
-            return None;
-        }
-        Some((host, srv.port))
-    })
+    let answers = lookup
+        .answers()
+        .iter()
+        .filter_map(|record| {
+            let RData::SRV(srv) = &record.data else {
+                return None;
+            };
+            let host = srv.target.to_string().trim_end_matches('.').to_string();
+            if host.is_empty() {
+                // A target of "." means the service is explicitly unavailable.
+                return None;
+            }
+            Some(SrvAnswer { priority: srv.priority, weight: srv.weight, host, port: srv.port })
+        })
+        .collect();
+    best_in_domain_srv(answers, domain)
 }
 
 async fn guess_and_probe(domain: &str) -> Option<ServerSettings> {
@@ -314,7 +364,89 @@ async fn guess_and_probe(domain: &str) -> Option<ServerSettings> {
 }
 
 async fn probe_tcp(host: String, port: u16) -> bool {
-    tokio::task::spawn_blocking(move || TcpStream::connect((host.as_str(), port)).is_ok())
+    // Bounded: an unreachable or filtered host would otherwise hold this
+    // probe (and so account setup) for the OS's full connect timeout.
+    tokio::task::spawn_blocking(move || {
+        crate::sync::tcp_connect(&host, port, std::time::Duration::from_secs(5)).is_ok()
+    })
         .await
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn host_membership_is_checked_on_whole_labels() {
+        assert!(host_in_domain("imap.example.com", "example.com"));
+        assert!(host_in_domain("example.com", "example.com"));
+        assert!(host_in_domain("IMAP.Example.COM.", "example.com"), "case and trailing dot are ignored");
+        assert!(!host_in_domain("evil-example.com", "example.com"), "bare suffix match");
+        assert!(!host_in_domain("example.com.evil.net", "example.com"));
+        assert!(!host_in_domain("imap.attacker.net", "example.com"));
+        assert!(!host_in_domain("com", "example.com"));
+    }
+
+    fn answer(priority: u16, weight: u16, host: &str) -> SrvAnswer {
+        SrvAnswer { priority, weight, host: host.to_string(), port: 993 }
+    }
+
+    /// Guards the credential-redirect bug: the first SRV answer used to
+    /// win regardless of where it pointed, and the password went there.
+    #[test]
+    fn srv_targets_outside_the_accounts_domain_are_never_used() {
+        let only_foreign = vec![answer(0, 100, "imap.attacker.net")];
+        assert_eq!(best_in_domain_srv(only_foreign, "example.com"), None);
+
+        // Even a better priority can't pull the choice off-domain.
+        let mixed = vec![answer(0, 100, "imap.attacker.net"), answer(10, 0, "imap.example.com")];
+        assert_eq!(best_in_domain_srv(mixed, "example.com"), Some(("imap.example.com".to_string(), 993)));
+    }
+
+    #[test]
+    fn srv_priority_and_weight_are_honored() {
+        let answers = vec![
+            answer(20, 50, "backup.example.com"),
+            answer(10, 10, "low-weight.example.com"),
+            answer(10, 60, "preferred.example.com"),
+        ];
+        assert_eq!(best_in_domain_srv(answers, "example.com").unwrap().0, "preferred.example.com");
+    }
+
+    /// Autoconfig decides where the password goes, so it must not be
+    /// fetchable over plain HTTP — checked by pointing it at a local
+    /// server that would happily serve a valid-looking file.
+    #[test]
+    fn autoconfig_is_never_fetched_over_plain_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let body = fetch_autoconfig_body(
+            &format!("http://127.0.0.1:{port}/mail/config-v1.1.xml"),
+            std::time::Duration::from_secs(5),
+        );
+
+        assert!(body.is_none());
+        assert!(listener.accept().is_err(), "a connection was made over plain http");
+    }
+
+    #[test]
+    fn autoconfig_fetch_times_out_on_a_server_that_never_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _accepter = std::thread::spawn(move || listener.accept().map(|(s, _)| s));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let body = fetch_autoconfig_body(
+                &format!("https://127.0.0.1:{port}/mail/config-v1.1.xml"),
+                std::time::Duration::from_millis(400),
+            );
+            let _ = tx.send(body.is_none());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "the fetch hung");
+    }
 }

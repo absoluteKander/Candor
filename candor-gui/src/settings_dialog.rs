@@ -93,8 +93,8 @@ pub fn build(
 
     let retention_days_row = adw::SpinRow::with_range(0.0, 3650.0, 1.0);
     retention_days_row.set_title("Keep message text for");
-    retention_days_row.set_subtitle("Days after receipt, 0 for no limit");
-    retention_days_row.set_value(settings.body_cache_max_age_days.unwrap_or(0) as f64);
+    retention_days_row.set_subtitle("Days after receipt (default 90), 0 for no limit");
+    retention_days_row.set_value(settings.effective_body_cache_max_age_days().unwrap_or(0) as f64);
     {
         let sender = input_sender.clone();
         retention_days_row.connect_notify_local(Some("value"), move |row, _| {
@@ -106,9 +106,9 @@ pub fn build(
     let retention_size_row = adw::SpinRow::with_range(0.0, 100_000.0, 10.0);
     retention_size_row.set_title("Maximum cache size");
     retention_size_row.set_subtitle(
-        "Megabytes of searchable text, 0 for no limit \u{2014} text only, never attachments, so this covers far more mail than the number suggests",
+        "Megabytes of searchable text (default 500), 0 for no limit \u{2014} text only, never attachments, so this covers far more mail than the number suggests",
     );
-    retention_size_row.set_value(settings.body_cache_max_bytes.map(|b| b / 1_000_000).unwrap_or(0) as f64);
+    retention_size_row.set_value(settings.effective_body_cache_max_bytes().map(|b| b / 1_000_000).unwrap_or(0) as f64);
     {
         let sender = input_sender.clone();
         retention_size_row.connect_notify_local(Some("value"), move |row, _| {
@@ -135,9 +135,9 @@ pub fn build(
     let reading_cache_row = adw::SpinRow::with_range(0.0, 100_000.0, 10.0);
     reading_cache_row.set_title("Maximum reading-pane cache size");
     reading_cache_row.set_subtitle(
-        "Megabytes, 0 for no limit \u{2014} text and headers only, attachments are never cached",
+        "Megabytes (default 500), 0 for no limit \u{2014} text and headers only, attachments are never cached",
     );
-    reading_cache_row.set_value(settings.reading_cache_max_bytes.map(|b| b / 1_000_000).unwrap_or(0) as f64);
+    reading_cache_row.set_value(settings.effective_reading_cache_max_bytes().map(|b| b / 1_000_000).unwrap_or(0) as f64);
     {
         let sender = input_sender.clone();
         reading_cache_row.connect_notify_local(Some("value"), move |row, _| {
@@ -161,6 +161,25 @@ pub fn build(
     }
     notifications_group.add(&mark_read_row);
 
+    let privacy_group = adw::PreferencesGroup::new();
+    privacy_group.set_title("Privacy");
+
+    let dkim_row = adw::SwitchRow::new();
+    dkim_row.set_title("Verify sender signatures (DKIM)");
+    dkim_row.set_subtitle(
+        "Off by default. Checking a signature looks up the sender's domain in DNS when you open a \
+         message, which can tell a sender who runs their own DNS that \u{2014} and when \u{2014} you \
+         opened it. Only affects messages opened after you turn it on.",
+    );
+    dkim_row.set_active(settings.verify_dkim_locally);
+    {
+        let sender = input_sender.clone();
+        dkim_row.connect_active_notify(move |row| {
+            let _ = sender.send(Msg::SetVerifyDkimLocally(row.is_active()));
+        });
+    }
+    privacy_group.add(&dkim_row);
+
     let accounts_group = build_accounts_group(&accounts, &input_sender);
 
     page.add(&inbox_group);
@@ -168,6 +187,7 @@ pub fn build(
     page.add(&sync_group);
     page.add(&search_group);
     page.add(&notifications_group);
+    page.add(&privacy_group);
     page.add(&accounts_group);
     dialog.add(&page);
 
@@ -314,6 +334,24 @@ fn build_accounts_group(accounts: &[config::AccountConfig], input_sender: &relm4
         }
         import_row.add_suffix(&import_btn);
         row.add_row(&import_row);
+
+        // Sign in again — only an OAuth account has a sign-in to renew.
+        if account.auth_method == config::AuthMethod::OAuthMicrosoft {
+            let reauth_row = adw::ActionRow::new();
+            reauth_row.set_title("Microsoft sign-in");
+            reauth_row.set_subtitle("Use this if the account stopped syncing after a password change or an expired sign-in");
+            let reauth_btn = gtk::Button::with_label("Sign in again");
+            reauth_btn.set_valign(gtk::Align::Center);
+            {
+                let sender = input_sender.clone();
+                let id = account.id.clone();
+                reauth_btn.connect_clicked(move |_| {
+                    let _ = sender.send(Msg::ReauthenticateAccount(id.clone()));
+                });
+            }
+            reauth_row.add_suffix(&reauth_btn);
+            row.add_row(&reauth_row);
+        }
 
         // Remove.
         let remove_row = adw::ActionRow::new();

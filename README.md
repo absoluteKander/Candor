@@ -77,7 +77,22 @@ of that works, you can enter server settings by hand. Candor deliberately
 does not query any third-party lookup service to do this — every source
 it checks is either built in or something you're already implicitly
 trusting by using that email address. Candor never talks to a server
-other than one you've explicitly identified as yours, for any reason.
+other than one you've explicitly identified as yours — the only exceptions
+are things you explicitly ask for: loading a remote image you clicked, and
+the optional, off-by-default DKIM lookup described under Security.
+
+A few message-handling rules that are easy to miss. Links in a message open
+only if they are `http`, `https` or `mailto` (a relative path, `file:`, or a
+scheme like `ssh:` or `magnet:` that would launch some other program is
+refused), and a link that goes to a bare IP address is flagged. A clicked
+remote image is fetched only from the public internet, never from an address
+on your own machine or network, and with a generic browser User-Agent rather
+than one naming Candor. A sender whose domain uses non-Latin look-alike
+characters (`xn--…`) turns the security badge red. **Reply** answers the
+sender's `From:` address, not `Reply-To:` — deliberately, since `Reply-To:`
+is the usual way to redirect an answer somewhere the sender wasn't — so for a
+mailing list, check the To field before sending. Replies keep the full
+thread's `References:` chain, and drafts are saved flagged as drafts.
 
 Gmail, Yahoo, and iCloud all still accept a password for this — in
 practice, a provider-issued app-specific password, since all three push
@@ -104,7 +119,12 @@ password Bridge gave you — no special integration needed or built.
 
 **Keeping the right account active.** Every account starts locked, and a
 locked account cannot send mail — not from a disabled button alone, but
-refused by the background daemon itself, so there's no path around it.
+refused by the background daemon itself rather than only by the window.
+That is a guard against mistakes and against the mail you open — not against
+other programs running as you: the daemon's session-bus interface is open to
+any process of the same user, as with most desktop services, so a program you
+run (or a sandboxed app you have granted session-bus access) could unlock an
+account and send. Keep untrusted software off your session bus.
 Unlocking is a single, deliberate click on that account's own tab, never
 a keyboard shortcut, and it has no automatic timeout: once unlocked, an
 account stays that way until you lock it again yourself. Composing,
@@ -140,9 +160,13 @@ interrupts you at the OS level. Every account, including the default one,
 also has a quiet in-tab indicator that lights up when it has unread mail
 you haven't looked at yet; click it once to mute that account's
 notifications entirely, a deliberate one-at-a-time action with no "mute
-everything" shortcut. Clicking a desktop notification brings Candor to the
-front and highlights the message in its list — it does not open the
-message or mark it read on its own; whether it should also mark it read
+everything" shortcut. While the window is open, Candor itself sends the
+notification, and clicking it brings Candor to the front and highlights the
+message in its list — it does not open the message or mark it read on its
+own. With the window closed, the background service sends it instead, under
+the same rules (default account, not muted, Inbox only); clicking one of
+those doesn't open the message yet. Either way, anything taken from the
+message is shown as plain text, never as formatting; whether it should also mark it read
 is a separate, off-by-default Settings toggle. The very first sync of a
 newly added account never fires a wall of notifications for mail that was
 already there.
@@ -181,19 +205,34 @@ guessed hostname, and nothing else. Candor never sends your email address,
 or anything about you, to a server you haven't explicitly chosen to trust
 by using that address in the first place.
 
-**Sender authentication is checked and shown, not just assumed.** Every
-opened message is checked for a valid DKIM signature (a real cryptographic
-verification against the sending domain's public key, not merely a check
-that a signature is present) and whether that signature's domain actually
-matches the visible sender address — a message can be validly signed by an
-unrelated domain while still spoofing the display name, and Candor checks
-for that specifically. SPF and DMARC results are read from the
+**Sender authentication is shown — and the one part that needs the network
+is your choice, not ours.** SPF and DMARC results are read from the
 authentication headers your own mail provider already adds on delivery,
 rather than re-verified independently, because a client has no reliable way
 to independently confirm the originating server's identity after the fact.
-This is summarized as a single Security indicator on each message, with
-the full breakdown available on request — not twelve lines of acronyms
-you're expected to interpret yourself.
+Those headers are plain text anyone can write into a message they send, so
+Candor only believes one that names your provider's own server (Gmail,
+Outlook/Microsoft 365, Yahoo and Fastmail are built in; for any other
+provider you can list its server name for the account in `accounts.toml`
+under `trusted_authserv_ids`). Otherwise SPF and DMARC show as unknown, not
+as whatever the sender claimed.
+Candor can also verify a message's DKIM signature itself — a real
+cryptographic check against the sending domain's public key, including
+whether the signing domain actually matches the visible sender (a message
+can be validly signed by an unrelated domain while still spoofing the
+display name). **That check is off by default.** It works by looking the
+signer's key up in DNS, and the *sender* chooses which name gets looked up:
+a sender who runs their own DNS can sign every recipient's copy differently
+and learn who opened the message and when — the same leak as a tracking
+pixel, delivered over DNS instead. Turning off remote images doesn't stop
+it, so Candor doesn't do it unless you ask. You can turn it on under
+Settings → Privacy if you accept that tradeoff (it then checks at most
+three signatures per message); until you do, DKIM reads "not checked".
+Only messages opened after you turn it on are verified, because the raw
+message isn't kept to check later. The result is summarized as a single
+Security indicator on each message, with the full breakdown available on
+request — not twelve lines of acronyms you're expected to interpret
+yourself.
 
 **Links are checked before they're opened.** Clicking a link in a message
 shows you exactly where it actually leads — with the real registrable
@@ -205,9 +244,13 @@ navigates anywhere itself.
 are handed to your desktop's own keyring service and never written to a
 config file or logged — confirmed directly, not assumed: nothing in this
 codebase prints, logs, or serializes a credential's actual value anywhere.
-Memory holding one gets explicitly overwritten the moment it's no longer
-needed, rather than just freed and left to linger until something else
-happens to reuse that spot. What this doesn't claim is that a credential
+Where Candor controls the buffer, memory holding one is explicitly
+overwritten the moment it's no longer needed, rather than just freed and
+left to linger. That isn't everywhere: a few copies live in places Candor
+doesn't own — the D-Bus library's message buffers, the mail-sending
+library's credential object, and the OAuth access and refresh tokens while
+they are held as ordinary strings — and those are only freed, not wiped.
+What this doesn't claim is that a credential
 can *never* end up in a crash dump — like any program that has to actually
 authenticate over the network, there's a real moment where it sits in
 plaintext in memory because that's what using it requires, and a crash at
@@ -220,11 +263,25 @@ protection it doesn't actually have.
 cached message text live in your own XDG data directory, never bundled or
 sent anywhere beyond your mail server itself. What gets cached, and for how
 long, follows a specific policy rather than growing without limit:
-messages you've starred or sent are kept indexed for search permanently;
-anything else you've simply opened is subject to a configurable age and
-size cap, with the oldest entries evicted first once that cap is hit. You
-control both limits, and the network check-in interval for folders other
-than your Inbox, from Settings.
+messages you've starred or sent are kept indexed for search permanently
+(for providers that don't file your sent mail in Sent themselves — Gmail and
+Microsoft do — Candor files a copy there, so sent mail has somewhere to
+live and be searched from);
+anything else you've simply opened is subject to an age and size cap
+(90 days and 500 MB by default, applied to both the searchable text and the
+reading pane's cache), with the oldest entries evicted first once a cap is
+hit. You control those limits — including turning them off with 0 — and the
+network check-in interval for folders other than your Inbox, from Settings.
+
+Removing an account deletes everything Candor stored for it on this
+computer — its message index, cached text (including starred and sent
+mail's search text), contacts and reading-pane cache — as well as its saved
+sign-in. Nothing on the mail server is touched. The local database is set
+to overwrite deleted content rather than just mark it free, and the removal
+flushes that straight to disk, so the text isn't left recoverable in the
+file afterward; the separate reading-pane cache files are deleted outright,
+which is as far as an application can go there short of overwriting the
+disk itself.
 
 **What "cached," "gone," and "gone but still cached" actually mean.** A
 message is **cached** whenever Candor holds a local copy of its content —
@@ -248,17 +305,27 @@ Settings for every other folder (25 minutes by default). If a message
 disappears from the server through some means other than clicking Delete
 in Candor — expunged elsewhere, deleted via webmail, a provider-side
 retention rule — it can still appear locally, cache and all, until that
-next check runs. This window closes on its own and never persists past
-the next sync of that folder.
+next check runs. This window closes on its own at the next sync of that folder — but
+only for the 100 most recent messages in it. That is how far back Candor
+re-checks each time, so a message deleted elsewhere that has since slipped
+further back than that stays in the local list, with its cached text
+still searchable, until the folder is re-synced from
+scratch, which happens if the server renumbers it.
 
-**The architecture itself limits what can go wrong.** The GUI process never
-writes to the local database directly — every change goes through the
-background daemon, which is the only process that holds your credentials or
-talks to your mail server. This isn't a security boundary against a
-malicious actor (both processes run as you, on your own machine), but it
-does mean there's exactly one place credential handling and network access
-happen, rather than that logic being duplicated and potentially
-inconsistent across the interface code.
+**The architecture itself limits what can go wrong.** The GUI process opens
+the local message database read-only — enforced by SQLite itself, so a
+stray write in the interface code fails instead of succeeding — and every
+change to it goes through the background daemon, which is the only process
+that reads your credentials back out of the keyring and talks to your mail
+server. The GUI does a few things on its own, deliberately: it writes
+display preferences to `accounts.toml` (under the same file lock the daemon
+uses, so neither can overwrite the other's change), it runs the Microsoft
+sign-in in your browser and briefly holds the resulting token to hand to the
+daemon, and it fetches a remote image only when you click that image. None
+of this is a security boundary against a malicious actor (both processes run
+as you, on your own machine), but it does mean there's one place credential
+handling and mail-server access happen, rather than that logic being
+duplicated and potentially inconsistent across the interface code.
 
 ## Testing and verification
 
@@ -343,7 +410,10 @@ about what isn't done yet:
   app's own code — the SMTP path uses the identical token and the
   equivalent authentication mechanism IMAP already proved works, but
   that's a structural argument, not a live confirmation, until it's
-  been watched succeeding on an account that isn't restricted.
+  been watched succeeding on an account that isn't restricted. Adding an
+  account whose SMTP is disabled no longer fails: it's added for reading,
+  with a message saying sending isn't available, and a "Sign in again"
+  button in Settings re-authenticates it if the token later dies.
 - Linux only, and specifically GTK4/libadwaita — there's no packaging for
   any other platform.
 - Plain text composing only; no rich-text or HTML authoring.

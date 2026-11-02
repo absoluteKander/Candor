@@ -1,7 +1,6 @@
 //! Walks already-sanitized email HTML into a flat sequence of rich-text
-//! segments, which `body_view` then feeds into a real `GtkTextBuffer` —
-//! replacing the old approach of rasterizing the whole message to a
-//! bitmap via litehtml. This is deliberately not a CSS layout engine:
+//! segments, which `body_view` then feeds into a real `GtkTextBuffer`.
+//! This is deliberately not a CSS layout engine:
 //! like FairEmail (the explicit reference point for this app), it keeps
 //! real selectable text, real clickable links, and per-image placeholders
 //! in exchange for *not* attempting pixel-faithful table/float layout —
@@ -47,11 +46,34 @@ pub enum Segment {
 /// boundary and everything downstream as not trusting it blindly.
 const SKIP_CONTENTS: &[&str] = &["script", "style", "head", "title"];
 
+/// How many levels of element nesting `walk` will descend into. `walk`
+/// recurses once per level, and a Rust stack overflow aborts the whole
+/// process (it can't be caught), so an email that nests tens of
+/// thousands of elements — a ~100 KB message is enough — would
+/// otherwise crash the app every time it's opened. Browsers cap their
+/// own parsers at a few hundred levels for the same reason; real mail,
+/// even layout-table-heavy marketing mail, stays far below this.
+const MAX_NESTING_DEPTH: usize = 256;
+
+const DEPTH_LIMIT_NOTICE: &str = "[The rest of this message is nested too deeply to display.]";
+
 pub fn html_to_segments(html: &str) -> Vec<Segment> {
-    let doc = Html::parse_fragment(html);
+    // Parsing cost is quadratic in nesting depth, and the daemon's own
+    // guard doesn't cover a verdict cached before it existed — so this
+    // can't rely on its caller having already limited depth. See
+    // `candor_core::html_nesting`.
+    let html = candor_core::html_nesting::guard(html);
+    segments_from_fragment(&Html::parse_fragment(&html))
+}
+
+/// The tree walk on its own, below the parse-time guard above. Its own
+/// `MAX_NESTING_DEPTH` is the separate, stack-safety limit: a Rust stack
+/// overflow can't be caught, so this has to hold even if the guard's
+/// depth estimate were ever wrong.
+fn segments_from_fragment(doc: &Html) -> Vec<Segment> {
     let mut out = Vec::new();
     let mut list_stack: Vec<Option<u32>> = Vec::new(); // None = unordered, Some(n) = next ordinal
-    walk(doc.tree.root(), &mut Vec::new(), &mut list_stack, &mut out);
+    walk(doc.tree.root(), 0, &mut Vec::new(), &mut list_stack, &mut out);
     out
 }
 
@@ -77,6 +99,7 @@ pub fn plain_text_segments(text: &str) -> Vec<Segment> {
 
 fn walk(
     node: ego_tree::NodeRef<Node>,
+    depth: usize,
     styles: &mut Vec<TextStyle>,
     list_stack: &mut Vec<Option<u32>>,
     out: &mut Vec<Segment>,
@@ -91,6 +114,12 @@ fn walk(
         Node::Element(el) => {
             let name = el.name();
             if SKIP_CONTENTS.contains(&name) {
+                return;
+            }
+            if depth >= MAX_NESTING_DEPTH {
+                out.push(Segment::ParagraphBreak);
+                out.push(Segment::Text { text: DEPTH_LIMIT_NOTICE.to_string(), styles: Vec::new() });
+                out.push(Segment::ParagraphBreak);
                 return;
             }
 
@@ -172,7 +201,7 @@ fn walk(
 
             let mut child = node.first_child();
             while let Some(c) = child {
-                walk(c, styles, list_stack, out);
+                walk(c, depth + 1, styles, list_stack, out);
                 child = c.next_sibling();
             }
 
@@ -193,7 +222,7 @@ fn walk(
         _ => {
             let mut child = node.first_child();
             while let Some(c) = child {
-                walk(c, styles, list_stack, out);
+                walk(c, depth + 1, styles, list_stack, out);
                 child = c.next_sibling();
             }
         }
@@ -206,16 +235,14 @@ fn walk(
 /// it in template-generated email) would show up as literal blank lines
 /// and runs of spaces in the rendered text.
 ///
-/// `pub`, not just used for HTML body text — confirmed live that a
-/// message `Subject` header with the same kind of zero-width padding
-/// (see `is_invisible_formatting_char`) hung the entire app for
+/// `pub`, not just used for HTML body text: a message `Subject`
+/// header with the same kind of zero-width padding (see
+/// `is_invisible_formatting_char`) can hang the entire app for
 /// *minutes*: `GtkEditable::set_text` on the compose Subject field (fed
 /// straight from the original message's raw, unsanitized subject when
-/// replying) got stuck inside Pango/HarfBuzz text shaping — the same
-/// "some input makes a text/layout library catastrophically slow" shape
-/// as litehtml's table-nesting pathology earlier, just a different
-/// library. Any header-derived text that reaches a GTK widget needs this
-/// pass, not only text that happened to come from HTML.
+/// replying) got stuck inside Pango/HarfBuzz text shaping — some input
+/// makes a text/layout library catastrophically slow. Any header-derived
+/// text that reaches a GTK widget needs this pass, not only text that happened to come from HTML.
 pub fn collapse_whitespace(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last_was_space = false;
@@ -325,7 +352,7 @@ mod tests {
     }
 
     /// `alt=""` is extremely common specifically on tracking pixels —
-    /// confirmed live: it rendered the inline placeholder's label as a
+    /// without this fallback its inline placeholder label renders as a
     /// literal empty "[]" next to a shield icon, with no indication of
     /// what it even was.
     #[test]
@@ -413,6 +440,139 @@ mod tests {
             .collect::<Vec<_>>()
             .join("");
         assert_eq!(text, "real content");
+    }
+
+    fn all_text(segments: &[Segment]) -> String {
+        segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    /// The parse-time guard, through the public entry point. A failure
+    /// here is a *timeout*, not a wrong answer: without the guard this
+    /// input takes minutes to parse in a debug build (cost is quadratic
+    /// in nesting depth), while the walk's own depth cap alone would
+    /// still produce a correct, truncated result — so the time bound is
+    /// what actually proves the guard is in place.
+    #[test]
+    fn pathologically_deep_nesting_is_cut_before_it_reaches_the_parser() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let started = std::time::Instant::now();
+                let html = "<div>".repeat(40_000) + "buried";
+                (html_to_segments(&html), started.elapsed())
+            })
+            .unwrap();
+        let (segments, elapsed) = handle.join().expect("must return instead of crashing");
+
+        assert!(elapsed < std::time::Duration::from_secs(5), "took {elapsed:?} — the guard isn't running");
+        let text = all_text(&segments);
+        assert!(!text.contains("buried"), "content past the limit should be dropped: {text}");
+        assert!(text.contains(candor_core::html_nesting::TRUNCATED_NOTICE), "should say so: {text}");
+    }
+
+    /// The walk's own stack-safety cap, below the guard (which allows
+    /// deeper nesting than the walk will recurse into). A Rust stack
+    /// overflow aborts the whole process rather than unwinding, so a
+    /// failure here shows up as the test binary dying with "has
+    /// overflowed its stack". 2 MiB matches tokio's blocking-pool
+    /// default, which is where `open_message` actually runs the walk.
+    #[test]
+    fn walk_depth_cap_prevents_stack_overflow_on_its_own() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let html = "<div>".repeat(6_000) + "buried";
+                segments_from_fragment(&Html::parse_fragment(&html))
+            })
+            .unwrap();
+        let segments = handle.join().expect("walk must return instead of crashing");
+
+        let text = all_text(&segments);
+        assert!(!text.contains("buried"), "content past the walk cap should be dropped: {text}");
+        assert!(text.contains(DEPTH_LIMIT_NOTICE), "should say so: {text}");
+    }
+
+    /// The cap must not touch realistic nesting (layout-table-heavy
+    /// marketing mail runs a few dozen levels deep at most).
+    #[test]
+    fn realistically_deep_nesting_is_not_truncated() {
+        let html = "<div>".repeat(60) + "still here";
+        let segments = html_to_segments(&html);
+        assert_eq!(all_text(&segments), "still here");
+    }
+
+    /// Runs `work` on its own thread and fails the test, rather than
+    /// hanging it, if it hasn't finished within `limit`.
+    fn finishes_within<T: Send + 'static>(limit: std::time::Duration, work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let _ = tx.send(work());
+            })
+            .unwrap();
+        rx.recv_timeout(limit).unwrap_or_else(|_| panic!("did not finish within {limit:?}"))
+    }
+
+    const HOSTILE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A message can be made of nothing but links or images. Every one has
+    /// to come through (a pile of hostile markup mustn't make real content
+    /// vanish) and none of it may take unbounded time.
+    #[test]
+    fn a_hundred_thousand_links_and_images_are_all_kept_in_bounded_time() {
+        let links = finishes_within(HOSTILE_LIMIT, || {
+            html_to_segments(&"<a href=\"https://x.example/p\">l</a>".repeat(100_000))
+        });
+        let link_count = links
+            .iter()
+            .filter(|s| matches!(s, Segment::Text { styles, .. } if styles.iter().any(|st| matches!(st, TextStyle::Link(_)))))
+            .count();
+        assert_eq!(link_count, 100_000);
+
+        let images = finishes_within(HOSTILE_LIMIT, || {
+            html_to_segments(&"<img src=\"https://x.example/p.gif\" alt=\"a\">".repeat(100_000))
+        });
+        assert_eq!(images.iter().filter(|s| matches!(s, Segment::Image { .. })).count(), 100_000);
+    }
+
+    #[test]
+    fn enormous_plain_text_and_padding_are_handled_in_bounded_time() {
+        let one_line = finishes_within(HOSTILE_LIMIT, || plain_text_segments(&"x".repeat(10_000_000)));
+        assert!(!one_line.is_empty());
+
+        let many_lines = finishes_within(HOSTILE_LIMIT, || plain_text_segments(&"line\n".repeat(1_000_000)));
+        assert!(many_lines.len() >= 1_000_000);
+
+        let cleaned = finishes_within(HOSTILE_LIMIT, || collapse_whitespace(&"\u{200B}".repeat(10_000_000)));
+        assert_eq!(cleaned, "", "zero-width padding should vanish entirely");
+        let stripped = finishes_within(HOSTILE_LIMIT, || strip_invisible_chars(&"a\u{200C}".repeat(5_000_000)));
+        assert_eq!(stripped.len(), 5_000_000);
+    }
+
+    /// Markup that never closes, closes wrongly, or lies about its
+    /// structure: only "returns" is being asserted.
+    #[test]
+    fn malformed_markup_never_panics_or_runs_away() {
+        for html in [
+            "<a href=\"x\">".repeat(100_000),
+            "</div>".repeat(100_000),
+            "<p><b><i>".repeat(100_000),
+            "<table><tr><td>".repeat(50_000),
+            "<ul><li>".repeat(50_000),
+            "<img src=\"".repeat(100_000),
+            "&amp;&lt;&#x0;&#99999999;".repeat(100_000),
+            "<\u{0}>".repeat(100_000),
+        ] {
+            finishes_within(HOSTILE_LIMIT, move || html_to_segments(&html));
+        }
     }
 
     #[test]

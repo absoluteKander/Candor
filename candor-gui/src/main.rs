@@ -161,6 +161,9 @@ enum Msg {
     SetIdleTimeoutMinutes(u32),
     SetReadingCacheMaxMb(u32),
     SetMarkReadOnNotificationClick(bool),
+    SetVerifyDkimLocally(bool),
+    /// Settings → Accounts → "Sign in again" for an OAuth account.
+    ReauthenticateAccount(String),
     /// One account's color/short-name changed from the Settings
     /// dialog's per-account row — written straight to `accounts.toml`
     /// from here (no daemon round trip; see `settings_dialog`'s own
@@ -416,6 +419,9 @@ impl AsyncComponent for App {
     ) -> AsyncComponentParts<Self> {
         let startup = list_accounts_startup().await;
 
+        let account_labels: Vec<(String, String)> =
+            startup.accounts.iter().map(|a| (a.id.clone(), a.label.clone())).collect();
+
         let mut tabs = AsyncFactoryVecDeque::builder().launch(adw::TabView::new()).forward(
             sender.input_sender(),
             |output| match output {
@@ -534,6 +540,48 @@ impl AsyncComponent for App {
         });
         relm4::main_application().add_action(&notification_action);
 
+        // An account whose saved sign-in stops working just stops syncing;
+        // the daemon logs it, and nobody reads logs. Two ways to hear about
+        // it: ask now (it may already be broken at startup, or have broken
+        // before the GUI was running), and listen for the daemon's
+        // `CredentialProblem` signal for anything that breaks while this
+        // window is open. Each account is announced at most once per run —
+        // the daemon already reports once per outage, and a dialog per
+        // retry would be unusable. (A daemon that isn't running yet just
+        // means no answer.)
+        let check_root = root.clone();
+        glib::spawn_future_local(async move {
+            let mut announced: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let label_for = |id: &str| {
+                account_labels.iter().find(|(i, _)| i == id).map(|(_, l)| l.clone()).unwrap_or_else(|| id.to_string())
+            };
+
+            let problems = async {
+                let conn = zbus::Connection::session().await?;
+                DaemonProxy::new(&conn).await?.credential_problems().await
+            }
+            .await
+            .unwrap_or_default();
+            for id in problems {
+                if announced.insert(id.clone()) {
+                    announce_credential_problem(&check_root, &label_for(&id)).await;
+                }
+            }
+
+            let Ok(conn) = zbus::Connection::session().await else { return };
+            let Ok(proxy) = DaemonProxy::new(&conn).await else { return };
+            let Ok(stream) = proxy.receive_credential_problem().await else { return };
+            let mut stream = Box::pin(stream);
+            while let Some(signal) =
+                std::future::poll_fn(|cx| zbus::export::futures_core::Stream::poll_next(stream.as_mut(), cx)).await
+            {
+                let Ok(args) = signal.args() else { continue };
+                if announced.insert(args.account_id.clone()) {
+                    announce_credential_problem(&check_root, &label_for(&args.account_id)).await;
+                }
+            }
+        });
+
         AsyncComponentParts { model, widgets }
     }
 
@@ -602,11 +650,11 @@ impl AsyncComponent for App {
                 self.persist_settings();
             }
             Msg::SetRetentionDays(v) => {
-                self.settings.body_cache_max_age_days = (v > 0).then_some(v);
+                self.settings.body_cache_max_age_days = Some(v);
                 self.persist_settings();
             }
             Msg::SetRetentionMaxMb(v) => {
-                self.settings.body_cache_max_bytes = (v > 0).then_some(v as u64 * 1_000_000);
+                self.settings.body_cache_max_bytes = Some(v as u64 * 1_000_000);
                 self.persist_settings();
             }
             Msg::SetIdleTimeoutMinutes(v) => {
@@ -614,11 +662,16 @@ impl AsyncComponent for App {
                 self.persist_settings();
             }
             Msg::SetReadingCacheMaxMb(v) => {
-                self.settings.reading_cache_max_bytes = (v > 0).then_some(v as u64 * 1_000_000);
+                self.settings.reading_cache_max_bytes = Some(v as u64 * 1_000_000);
                 self.persist_settings();
             }
             Msg::SetMarkReadOnNotificationClick(v) => {
                 self.settings.mark_read_on_notification_click = v;
+                self.persist_settings();
+            }
+            Msg::ReauthenticateAccount(id) => self.reauthenticate(&id, root).await,
+            Msg::SetVerifyDkimLocally(v) => {
+                self.settings.verify_dkim_locally = v;
                 self.persist_settings();
             }
             Msg::SetAccountColor(id, color) => {
@@ -652,11 +705,11 @@ impl AsyncComponent for App {
                 }
             }
             Msg::SetAccountDefault(id) => {
-                let _ = config::load().and_then(|mut cfg| {
+                let _ = config::update(|cfg| {
                     for acc in cfg.accounts.iter_mut() {
                         acc.is_default = acc.id == id;
                     }
-                    config::save(&cfg)
+                    Ok(())
                 });
                 let mut guard = self.strip.guard();
                 for i in 0..guard.len() {
@@ -674,6 +727,15 @@ impl AsyncComponent for App {
                 }
             }
             Msg::RemoveAccountRequest(id) => {
+                let label = self
+                    .strip
+                    .iter()
+                    .find(|row| row.account_id == id)
+                    .map(|row| row.label.clone())
+                    .unwrap_or_else(|| id.clone());
+                if !confirm_account_removal(root, &label).await {
+                    return;
+                }
                 let index = self.tabs.iter().position(|tab| tab.is_some_and(|tab| tab.account_id == id));
                 if let Some(index) = index {
                     self.tabs.send(index, account_tab::Msg::RemoveAccount);
@@ -706,9 +768,9 @@ impl App {
     /// reflects the change immediately — see `App::settings`'s doc
     /// comment.
     fn persist_settings(&mut self) {
-        let result = config::load().and_then(|mut cfg| {
+        let result = config::update(|cfg| {
             cfg.settings = self.settings.clone();
-            config::save(&cfg)
+            Ok(())
         });
         if result.is_ok() {
             self.tabs.broadcast(account_tab::Msg::SetSettings(self.settings.clone()));
@@ -735,13 +797,13 @@ impl App {
         self.strip.guard().swap(index, target);
 
         let order: Vec<String> = self.strip.iter().map(|row| row.account_id.clone()).collect();
-        let _ = config::load().and_then(|mut cfg| {
+        let _ = config::update(|cfg| {
             for acc in cfg.accounts.iter_mut() {
                 if let Some(position) = order.iter().position(|id| *id == acc.id) {
                     acc.tab_order = position as u32;
                 }
             }
-            config::save(&cfg)
+            Ok(())
         });
     }
 
@@ -764,11 +826,53 @@ impl App {
 /// error-recovery UI for, so this just quietly no-ops on failure
 /// rather than returning a `Result` every caller would discard anyway.
 fn mutate_account_config(id: &str, f: impl FnOnce(&mut config::AccountConfig)) {
-    let Ok(mut cfg) = config::load() else { return };
-    if let Some(acc) = cfg.accounts.iter_mut().find(|a| a.id == id) {
-        f(acc);
-    }
-    let _ = config::save(&cfg);
+    let _ = config::update(|cfg| {
+        if let Some(acc) = cfg.accounts.iter_mut().find(|a| a.id == id) {
+            f(acc);
+        }
+        Ok(())
+    });
+}
+
+async fn announce_credential_problem(root: &adw::ApplicationWindow, account_label: &str) {
+    show_message(
+        root,
+        &format!("Can't sign in to {account_label}"),
+        "This account's saved sign-in isn't working, so it has stopped syncing. For a Microsoft account, \
+         open Settings \u{2192} Accounts \u{2192} this account \u{2192} \"Sign in again\". If you changed the \
+         account's password (or app password), remove the account and add it again.",
+    )
+    .await;
+}
+
+/// Removing an account is not undoable from here: its credential is
+/// deleted and everything Candor stored for it on this computer goes too.
+/// One click in Settings used to be enough; now it has to be confirmed,
+/// and the dialog says what is and isn't affected.
+async fn confirm_account_removal(root: &adw::ApplicationWindow, account_label: &str) -> bool {
+    let dialog = relm4::gtk::AlertDialog::builder()
+        .modal(true)
+        .message(format!("Remove {account_label}?"))
+        .detail(
+            "This signs the account out of Candor and deletes its mail, search text and contacts stored on \
+             this computer. Nothing on the mail server is touched, and you can add the account again later.",
+        )
+        .buttons(["Cancel", "Remove"])
+        .cancel_button(0)
+        .default_button(0)
+        .build();
+    matches!(dialog.choose_future(Some(root)).await, Ok(1))
+}
+
+/// A plain one-button message over the main window.
+async fn show_message(root: &adw::ApplicationWindow, message: &str, detail: &str) {
+    let dialog = relm4::gtk::AlertDialog::builder()
+        .modal(true)
+        .message(message)
+        .detail(detail)
+        .buttons(["OK"])
+        .build();
+    let _ = dialog.choose_future(Some(root)).await;
 }
 
 /// Whether this email's domain is one Microsoft has moved (or is
@@ -816,14 +920,64 @@ impl App {
 
         let result = self.call_daemon_oauth(&username, &token).await;
         self.submitting = false;
+        let (result, send_warning) = match result {
+            Ok((added, id, warning)) => (Ok((added, id)), (!warning.is_empty()).then_some(warning)),
+            Err(e) => (Err(e), None),
+        };
         self.handle_add_account_result(result, root).await;
+        if let Some(warning) = send_warning {
+            show_message(
+                root,
+                "Account added, but sending isn't available yet",
+                &format!(
+                    "You can read this account's mail. The server wouldn't accept the sign-in for \
+                     sending — often an administrator has turned off SMTP sign-in for the mailbox.\n\n{warning}"
+                ),
+            )
+            .await;
+        }
+    }
+
+    /// Signs the user in with Microsoft again for an existing account whose
+    /// stored sign-in stopped working, and hands the new token to the
+    /// daemon, which verifies it as that same account before storing it.
+    async fn reauthenticate(&mut self, account_id: &str, root: &adw::ApplicationWindow) {
+        let signed_in = tokio::task::spawn_blocking(candor_core::oauth::interactive_sign_in).await;
+        let outcome: Result<(), String> = match signed_in {
+            Ok(Ok(token)) => {
+                let result = async {
+                    let conn = zbus::Connection::session().await?;
+                    let proxy = DaemonProxy::new(&conn).await?;
+                    proxy
+                        .reauthenticate_oauth_account(
+                            account_id,
+                            &token.access_token,
+                            &token.refresh_token,
+                            token.expires_at,
+                        )
+                        .await
+                }
+                .await;
+                match result {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err("The new sign-in wasn't accepted.".to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Ok(Err(e)) => Err(format!("{e:#}")),
+            Err(e) => Err(e.to_string()),
+        };
+        match outcome {
+            Ok(()) => show_message(root, "Signed in again", "This account is syncing again.").await,
+            Err(detail) => show_message(root, "Couldn't sign in again", &detail).await,
+        }
     }
 
     async fn call_daemon_oauth(
         &self,
         username: &str,
         token: &candor_core::oauth::FreshToken,
-    ) -> zbus::Result<(bool, String)> {
+    ) -> zbus::Result<(bool, String, String)> {
         let conn = zbus::Connection::session().await?;
         let proxy = DaemonProxy::new(&conn).await?;
 
@@ -1100,11 +1254,11 @@ async fn list_accounts_startup() -> StartupState {
                 if let Some((_, first)) = accounts.first_mut() {
                     first.is_default = true;
                     let default_id = first.id.clone();
-                    let _ = config::load().and_then(|mut cfg| {
+                    let _ = config::update(|cfg| {
                         if let Some(acc) = cfg.accounts.iter_mut().find(|a| a.id == default_id) {
                             acc.is_default = true;
                         }
-                        config::save(&cfg)
+                        Ok(())
                     });
                 }
             }
@@ -1125,7 +1279,7 @@ fn main() {
     // that's actually emitting them, not just somewhere in the
     // dependency graph.
     tracing_subscriber::fmt::init();
-    let app = RelmApp::new("dev.candor.gui");
+    let app = RelmApp::new(config::GUI_APP_ID);
     theme::apply_and_watch();
     app.run_async::<App>(());
 }
@@ -1144,7 +1298,11 @@ mod architecture_regression_tests {
     /// miss any write function added after this test was written.
     const ALLOWED_STORE_REFERENCES: &[&str] = &[
         // Read-only functions actually called from the GUI today.
-        "open",
+        // `open_read_only`, never `open`: the latter is a read-write
+        // connection (and creates the schema). The connection itself
+        // being read-only is enforced by SQLite — see
+        // `store::open_read_only` — this scan is a second tripwire.
+        "open_read_only",
         "list_folders",
         "list_messages",
         "list_snoozed",
@@ -1173,6 +1331,14 @@ mod architecture_regression_tests {
         let mut found = Vec::new();
         for line in text.lines() {
             let code_part = line.split("//").next().unwrap_or(line);
+            // Forms that import names without writing `store::name` at the
+            // use site, which the scan below would otherwise never see:
+            // `use ...::store::{update_flags}`, `store::*`, `store as s`.
+            for hidden in ["store::{", "store::*", "store as "] {
+                if code_part.contains(hidden) {
+                    found.push(format!("<{hidden}>"));
+                }
+            }
             let mut rest = code_part;
             while let Some(idx) = rest.find("store::") {
                 let after = &rest[idx + "store::".len()..];
@@ -1185,6 +1351,18 @@ mod architecture_regression_tests {
             }
         }
         found
+    }
+
+    /// Everything up to the first line that is *exactly* `#[cfg(test)]`
+    /// (a comment that merely mentions it doesn't count). Test modules
+    /// ship nothing, and they have to be skipped: this file's own tests
+    /// are full of the very patterns the scan hunts for. Every test
+    /// module in this crate sits at the end of its file.
+    fn production_code(text: &str) -> String {
+        text.lines()
+            .take_while(|line| line.trim() != "#[cfg(test)]")
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Guards the architecture promise in the README's "The
@@ -1207,7 +1385,7 @@ mod architecture_regression_tests {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("reading source file");
-            for name in store_references_in(&text) {
+            for name in store_references_in(&production_code(&text)) {
                 if !ALLOWED_STORE_REFERENCES.contains(&name.as_str()) {
                     violations.push(format!("{}: store::{}", path.display(), name));
                 }
@@ -1219,5 +1397,42 @@ mod architecture_regression_tests {
             "candor-gui referenced store:: functionality outside the read-only allowlist:\n{}",
             violations.join("\n")
         );
+    }
+
+    /// The scanner has to be able to fail: each of these is a way a
+    /// write function could be reached without a plain `store::name`
+    /// reference, and each must be reported.
+    #[test]
+    fn scanner_flags_imports_that_hide_the_function_name() {
+        for hidden in [
+            "use candor_core::store::{update_flags};",
+            "use candor_core::store::*;",
+            "use candor_core::store as s;",
+            "candor_core::store::update_flags(&db);",
+        ] {
+            let refs = store_references_in(hidden);
+            assert!(
+                refs.iter().any(|r| !ALLOWED_STORE_REFERENCES.contains(&r.as_str())),
+                "scanner missed: {hidden}"
+            );
+        }
+        // And an ordinary read-only reference is still accepted.
+        assert!(store_references_in("let db = store::open_read_only();")
+            .iter()
+            .all(|r| ALLOWED_STORE_REFERENCES.contains(&r.as_str())));
+        // `open` (read-write) is no longer allowed.
+        assert!(store_references_in("let db = store::open();")
+            .iter()
+            .any(|r| !ALLOWED_STORE_REFERENCES.contains(&r.as_str())));
+    }
+
+    #[test]
+    fn only_code_before_the_test_module_is_scanned_and_a_comment_cant_hide_the_rest() {
+        let file = "fn a() { store::update_flags(); }\n#[cfg(test)]\nmod t { fn b() { store::delete_messages(); } }";
+        let refs = store_references_in(&production_code(file));
+        assert_eq!(refs, vec!["update_flags".to_string()], "production violation kept, test-module text ignored");
+
+        let sneaky = "// mentions #[cfg(test)] in prose\nfn a() { store::update_flags(); }";
+        assert!(!store_references_in(&production_code(sneaky)).is_empty(), "a comment must not end the scan early");
     }
 }

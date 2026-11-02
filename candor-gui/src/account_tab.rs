@@ -70,6 +70,8 @@ struct ReadingPane {
     security_ok: bool,
     link_warnings: Vec<LinkWarning>,
     message_id: Option<String>,
+    /// The message's own `References` chain, extended by a reply.
+    references: Vec<String>,
     body_text: Option<String>,
     attachments: Vec<AttachmentInfo>,
     /// Every inline image placeholder built for this message — lets
@@ -238,7 +240,7 @@ pub struct AccountTab {
     /// `ComposeTo`, and relm4 re-runs every `#[watch]` binding on *any*
     /// message with no equality check — so the fresh `update_view()`
     /// called `set_text` again with the identical text, which fired
-    /// `changed` again, forever. Confirmed live: the main thread spun at
+    /// `changed` again, forever: the main thread spun at
     /// 100% CPU with zero syscalls, stuck re-doing real Pango/fontconfig
     /// text shaping on every iteration of that cycle, never completing.
     /// Same one-time-bind fix as `compose_body_buffer` above, just for
@@ -312,8 +314,8 @@ pub struct AccountTab {
     /// already-gone source. `SourceId::remove()` panics in that case,
     /// and since this all happens inside a GTK signal callback (an FFI
     /// boundary the panic can't unwind across), the whole process
-    /// aborted — confirmed live via coredump: switching Ctrl+1/Ctrl+2
-    /// back and forth quickly reproduced it every time. A generation
+    /// aborted — switching Ctrl+1/Ctrl+2 back and forth quickly
+    /// reproduced it every time. A generation
     /// counter needs no cancellation at all, so this can't recur.
     kb_flash_generation: u64,
     /// True once the keyboard (X, on the focused row) has touched the
@@ -1061,8 +1063,7 @@ impl AsyncFactoryComponent for AccountTab {
                                     },
 
                                     // Explicit "Load more" rather than
-                                    // infinite scroll (the user's own
-                                    // choice) — shown only when the list
+                                    // infinite scroll — shown only when the list
                                     // currently shows exactly
                                     // `folder_list_limit` messages, since
                                     // that's the only signal available
@@ -1784,7 +1785,7 @@ impl AccountTab {
     /// local read, no D-Bus round trip needed.
     fn reload(&mut self) {
         let account_id = self.account_id.clone();
-        let Ok(db) = store::open() else { return };
+        let Ok(db) = store::open_read_only() else { return };
 
         let infos = store::list_folders(&db, &account_id).unwrap_or_default();
         let mut displays: Vec<_> = infos.iter().map(folder_display::normalize).collect();
@@ -1961,9 +1962,9 @@ impl AccountTab {
 
         // `richtext::collapse_whitespace` on every header/body field that
         // can end up in a GTK widget, not just HTML body text it was
-        // originally written for — confirmed live that a raw `Subject`
+        // originally written for: a raw `Subject`
         // header (automated/marketing email headers can carry the same
-        // zero-width padding bodies do) hung the whole app for minutes
+        // zero-width padding bodies do) can hang the whole app for minutes
         // feeding straight into an `EntryRow` on Reply. Headers are
         // exactly the kind of thing that never goes through the HTML
         // sanitizer at all, so nothing was ever filtering this out of
@@ -1972,13 +1973,13 @@ impl AccountTab {
         let from = richtext::collapse_whitespace(cached.from_address.as_deref().unwrap_or("(unknown sender)"));
         let from_name = cached.from_name.as_deref().map(richtext::collapse_whitespace).filter(|n| !n.is_empty());
         let message_id = cached.message_id;
+        let references = cached.references;
         let body_text = cached.body_text.as_deref().map(richtext::strip_invisible_chars);
         let to_addrs = richtext::collapse_whitespace(&cached.to);
         let cc_addrs = richtext::collapse_whitespace(&cached.cc);
 
-        // Walking the HTML into rich-text segments is cheap compared to
-        // what litehtml's CSS layout used to cost, but it's still real
-        // work proportional to message size — keep it off the main
+        // Walking the HTML into rich-text segments is cheap, but it's
+        // still real work proportional to message size — keep it off the main
         // thread rather than assume it's always negligible.
         let segments = if html.trim().is_empty() {
             let text = body_text.clone().unwrap_or_default();
@@ -2026,6 +2027,7 @@ impl AccountTab {
             link_warnings: verdict.as_ref().map(|v| v.link_warnings.clone()).unwrap_or_default(),
             attachments: verdict.map(|v| v.attachments).unwrap_or_default(),
             message_id,
+            references,
             body_text,
             pending_images,
             flagged,
@@ -2127,7 +2129,7 @@ impl AccountTab {
     /// in the message handler. Awaiting it inline was the bug: relm4
     /// only processes one message at a time, so the *entire* UI sat
     /// frozen — not just the compose screen — for however long the
-    /// IMAP `APPEND` (confirmed live: 3-4 seconds) took to come back,
+    /// IMAP `APPEND` (typically 3-4 seconds) took to come back,
     /// which is a much worse user experience than "the draft shows up
     /// a moment after you're already back in the inbox."
     /// Closes the search bar and restores keyboard focus to wherever it
@@ -2141,7 +2143,7 @@ impl AccountTab {
         // Hiding the search bar's container doesn't by itself clear GTK
         // keyboard focus away from whatever was focused inside it — GTK
         // just advances focus to the next focusable widget in the chain
-        // (confirmed live: it lands on the header's search toggle
+        // (it lands on the header's search toggle
         // button), which then silently re-activates itself on a bare
         // Return/Enter afterward, since a focused `GtkButton` handles
         // that key *before* it ever reaches this window's
@@ -2346,7 +2348,7 @@ impl AccountTab {
     /// message with inline image placeholders embeds real widgets into
     /// `reading_text_view` via `TextChildAnchor`, and those stay attached
     /// (GTK holds its own reference) regardless of whether our own
-    /// `ReadingPane` struct still exists. Confirmed live: just hiding
+    /// `ReadingPane` struct still exists. Just hiding
     /// that pane while switching to compose (so "Back" could return to
     /// the same message) still hung the whole app on Reply/Forward for a
     /// message with several embedded images — clearing the buffer
@@ -2380,6 +2382,7 @@ impl AccountTab {
         let body = format!("\n\n{} wrote:\n{quoted}", reading.from);
         let to = reading.from.clone();
         let message_id = reading.message_id.clone();
+        let references = candor_core::body::reply_references(&reading.references, message_id.as_deref());
 
         self.close_reading();
         self.compose_body_buffer.set_text(&self.with_signature(&body));
@@ -2391,8 +2394,8 @@ impl AccountTab {
         self.compose = Some(ComposeState {
             to,
             subject,
-            in_reply_to: message_id.clone(),
-            references: message_id,
+            in_reply_to: message_id,
+            references,
             sending: false,
             kind: ComposeKind::Reply,
             attachments: Vec::new(),
@@ -2426,6 +2429,7 @@ impl AccountTab {
         let body = format!("\n\n{} wrote:\n{quoted}", reading.from);
         let to = reply_all_recipients(reading, Some(self.email.as_str()));
         let message_id = reading.message_id.clone();
+        let references = candor_core::body::reply_references(&reading.references, message_id.as_deref());
 
         self.close_reading();
         self.compose_body_buffer.set_text(&self.with_signature(&body));
@@ -2436,8 +2440,8 @@ impl AccountTab {
         self.compose = Some(ComposeState {
             to,
             subject,
-            in_reply_to: message_id.clone(),
-            references: message_id,
+            in_reply_to: message_id,
+            references,
             sending: false,
             kind: ComposeKind::ReplyAll,
             attachments: Vec::new(),
@@ -2485,10 +2489,7 @@ impl AccountTab {
         });
     }
 
-    /// Opens a multi-file picker and appends whatever's picked to the
-    /// open compose's attachment list; does nothing if the picker is
-    /// cancelled or compose isn't open.
-    /// "Import Contacts…" in Preferences — a one-time import, not a
+    /// "Import Contacts…" in Settings — a one-time import, not a
     /// live sync. File picking happens here (GUI), but the actual CSV read/parse/
     /// upsert happens daemon-side (`import_contacts_csv`'s D-Bus
     /// method) — consistent with every other write in this app going
@@ -2519,6 +2520,9 @@ impl AccountTab {
         };
     }
 
+    /// Opens a multi-file picker and appends whatever's picked to the
+    /// open compose's attachment list; does nothing if the picker is
+    /// cancelled or compose isn't open.
     async fn attach_file(&mut self) {
         let dialog = gtk::FileDialog::builder().title("Attach Files").build();
         let Ok(files) = dialog.open_multiple_future(Some(&self.window)).await else {
@@ -2591,7 +2595,7 @@ impl AccountTab {
     /// same source the sidebar already reads from, no network round trip
     /// needed just to find a folder name.
     fn special_use_folder(&self, special_use: &str) -> Option<String> {
-        let db = store::open().ok()?;
+        let db = store::open_read_only().ok()?;
         let folders = store::list_folders(&db, &self.account_id).ok()?;
         folders.into_iter().find(|f| f.special_use.as_deref() == Some(special_use)).map(|f| f.name)
     }
@@ -2820,7 +2824,7 @@ impl AccountTab {
         self.contact_suggestions = if segment.is_empty() {
             Vec::new()
         } else {
-            store::open()
+            store::open_read_only()
                 .ok()
                 .and_then(|db| store::search_contacts(&db, &self.account_id, segment, 6).ok())
                 .unwrap_or_default()
@@ -2870,9 +2874,9 @@ impl AccountTab {
     /// The reading pane's opt-in "Add to contacts" button
     /// (`Msg::AddContact`) — adds the open message's sender. No
     /// confirmation dialog, no visible change beyond the status line:
-    /// the whole point, per the user's own framing, is that this is a
-    /// "click this if you want, or just ignore it" affordance, not a
-    /// decision the app interrupts anything to ask about.
+    /// the whole point is that this is a "click this if you want, or
+    /// just ignore it" affordance, not a decision the app interrupts
+    /// anything to ask about.
     async fn add_contact(&mut self) {
         let Some(reading) = self.reading.as_ref() else {
             return;
@@ -2961,7 +2965,7 @@ impl AccountTab {
         // One connection and one `reload()` for the whole batch, not
         // one of each per message — see `bulk_mark_toggle`'s doc
         // comment for why that distinction actually matters now that
-        // these calls are fast (confirmed live: 200+ messages with a
+        // these calls are fast (200+ messages with a
         // fresh connection and a full list rebuild after literally
         // every single one made a bulk action feel like it was
         // grinding through them one at a time, which it genuinely was).
@@ -3603,8 +3607,8 @@ impl AccountTab {
     /// own connect-then-reload shape is fine for a single click, but
     /// looping it over a large selection meant opening a fresh D-Bus
     /// connection *and* fully rebuilding the entire message list from
-    /// SQLite after every individual message — confirmed live that
-    /// unstarring 200+ messages in Junk this way took long enough to
+    /// SQLite after every individual message — unstarring
+    /// 200+ messages in Junk this way took long enough to
     /// look like it had hung, even though each underlying write is
     /// itself fast (local-only, no network — see `queue_flag_change`
     /// on the daemon side). The actual bottleneck was never the write;
@@ -3848,13 +3852,6 @@ impl AccountTab {
                     });
                 }
 
-                // Cache the body we just sent — exempt from retention
-                // forever, same as starring (see `message_bodies`'s
-                // caching policy). Zero network cost: we already have
-                // the exact text in hand, nothing to fetch back. Not
-                // done for Forward — the user's caching policy named
-                // new compose/Reply/Reply All specifically, not
-                // Forward, and this isn't the place to assume it in.
                 // Sent-mail contact auto-harvest — only when every
                 // recipient was typed from scratch by the user
                 // (New/Forward both start with an empty To field),
@@ -3879,6 +3876,12 @@ impl AccountTab {
                     });
                 }
 
+                // Cache the body we just sent — exempt from retention
+                // forever, same as starring (see `message_bodies`'s
+                // caching policy). Zero network cost: we already have
+                // the exact text in hand, nothing to fetch back. Covers
+                // new compose, Reply and Reply All; Forward is
+                // deliberately excluded.
                 if !matches!(kind, ComposeKind::Forward) {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -3902,18 +3905,6 @@ impl AccountTab {
         }
     }
 
-    /// Fetches the blocked remote images for the open message (only after
-    /// explicit confirmation — loading them tells the sender the message
-    /// was opened, which is exactly what blocking them by default avoids)
-    /// and re-renders with them in place.
-    /// Fetches one image — only after the user's explicit click on its
-    /// placeholder, and (for a suspected tracking pixel specifically) an
-    /// extra confirmation first — and swaps the placeholder's button for
-    /// the real picture in place. Ordinary images don't get a second
-    /// confirmation dialog on top of the click itself: that would be
-    /// friction for every single image in a message, defeating the point
-    /// of loading them one at a time instead of all-or-nothing.
-
     /// A click on the message body: look up which link tag (if any) sits
     /// under the click point, and if there is one, confirm with the user
     /// — showing exactly where it goes (registrable domain called out
@@ -3929,6 +3920,21 @@ impl AccountTab {
         let Some(url) = body_view::href_at(&self.reading_text_view, x, y) else {
             return;
         };
+
+        // The sanitizer already drops other schemes and relative links; this
+        // is the second lock, on the one place that hands a string to the
+        // desktop's opener (which would open a relative path as a local file
+        // and launch a registered handler for `ssh:`, `magnet:`…).
+        if !body_view::is_openable_link(&url) {
+            let dialog = gtk::AlertDialog::builder()
+                .modal(true)
+                .message("Candor won't open this link")
+                .detail("Only web (http/https) and email (mailto) links can be opened from a message.")
+                .buttons(["OK"])
+                .build();
+            let _ = dialog.choose_future(Some(&self.window)).await;
+            return;
+        }
 
         let mismatch =
             self.reading.as_ref().and_then(|r| r.link_warnings.iter().find(|w| w.href == url)).cloned();
@@ -4330,9 +4336,25 @@ fn attachment_summary(paths: &[PathBuf]) -> String {
 /// called after the user has explicitly clicked that specific image's
 /// placeholder — nothing here ever touches the network before then.
 fn fetch_one_image(url: &str) -> Option<Vec<u8>> {
+    fetch_one_image_with(url, IMAGE_FETCH_TIMEOUT)
+}
+
+/// Whole-request budget for one clicked image — `ureq` has no timeout by
+/// default, so a slow or silent server would pin a blocking thread
+/// forever.
+const IMAGE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn fetch_one_image_with(url: &str, timeout: std::time::Duration) -> Option<Vec<u8>> {
+    // The URL is the sender's choice, so the agent refuses anything that
+    // resolves to a loopback, LAN or link-local address (on every redirect
+    // too) and presents a generic User-Agent. See `candor_core::public_http`.
+    fetch_image_via(&candor_core::public_http::agent(timeout, 5), url)
+}
+
+fn fetch_image_via(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
     const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 
-    let mut response = ureq::get(url).call().ok()?;
+    let mut response = agent.get(url).call().ok()?;
     let mut buf = Vec::new();
     response.body_mut().as_reader().take(MAX_IMAGE_BYTES).read_to_end(&mut buf).ok()?;
     Some(buf)
@@ -4474,6 +4496,7 @@ fn security_is_ok(v: Option<&MessageVerdict>) -> bool {
         && v.attachment_warnings.is_empty()
         && !v.sender_display_mismatch
         && !v.reply_to_mismatch
+        && !v.from_domain_is_punycode
 }
 
 fn summarize_verdict(v: Option<&MessageVerdict>) -> String {
@@ -4490,8 +4513,25 @@ fn summarize_verdict(v: Option<&MessageVerdict>) -> String {
         format!("{label}: {state}")
     };
 
+    // `dkim_verified == None` alone is ambiguous: it means both "never
+    // checked" (the default — checking is opt-in, see
+    // `AppSettings::verify_dkim_locally`) and "checked, no signature".
+    // A verdict cached before `dkim_checked` existed that has a result
+    // was necessarily checked.
+    let dkim = if v.dkim_temp_error {
+        "DKIM: couldn't check"
+    } else if v.dkim_checked || v.dkim_verified.is_some() {
+        match v.dkim_verified {
+            Some(true) => "DKIM: pass",
+            Some(false) => "DKIM: fail",
+            None => "DKIM: no signature",
+        }
+    } else {
+        "DKIM: not checked"
+    };
+
     let mut parts = vec![
-        fmt("DKIM", v.dkim_verified),
+        dkim.to_string(),
         fmt("SPF", v.spf_pass),
         fmt("DMARC", v.dmarc_pass),
     ];
@@ -4514,8 +4554,38 @@ fn summarize_verdict(v: Option<&MessageVerdict>) -> String {
     if v.reply_to_mismatch {
         parts.push("reply-to differs from sender".to_string());
     }
+    if v.from_domain_is_punycode {
+        parts.push("sender domain uses non-Latin characters (xn--)".to_string());
+    }
 
     parts.join(" · ")
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    /// A clicked image whose server accepts the connection and never
+    /// answers must give up instead of pinning its thread forever.
+    #[test]
+    fn an_image_server_that_never_answers_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _accepter = std::thread::spawn(move || listener.accept().map(|(s, _)| s));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // A plain agent, not the production one: that one (rightly)
+            // refuses loopback, which is where this test's server lives.
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_millis(400)))
+                .build()
+                .into();
+            let result = fetch_image_via(&agent, &format!("http://127.0.0.1:{port}/pixel.gif"));
+            let _ = tx.send(result.is_none());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "the fetch hung");
+    }
 }
 
 #[cfg(test)]
@@ -4553,6 +4623,56 @@ mod security_badge_tests {
             dmarc_pass: Some(true),
             ..Default::default()
         };
+        assert!(security_is_ok(Some(&verdict)));
+    }
+
+    /// "Not checked" (the default) and "checked, no signature" are
+    /// different facts that both leave `dkim_verified` as `None`; the
+    /// summary must say which, or an unchecked message reads as if it
+    /// had been examined and found unsigned.
+    #[test]
+    fn summary_distinguishes_not_checked_from_no_signature_from_a_result() {
+        let unchecked = MessageVerdict::default();
+        assert!(summarize_verdict(Some(&unchecked)).contains("DKIM: not checked"));
+
+        let no_sig = MessageVerdict { dkim_checked: true, ..Default::default() };
+        assert!(summarize_verdict(Some(&no_sig)).contains("DKIM: no signature"));
+
+        let pass = MessageVerdict { dkim_checked: true, dkim_verified: Some(true), ..Default::default() };
+        assert!(summarize_verdict(Some(&pass)).contains("DKIM: pass"));
+
+        // A verdict cached before `dkim_checked` existed, with a real
+        // result, must still read as checked.
+        let legacy = MessageVerdict { dkim_verified: Some(false), ..Default::default() };
+        assert!(summarize_verdict(Some(&legacy)).contains("DKIM: fail"));
+    }
+
+    /// A lookalike (punycode) sender domain must not read as security-OK
+    /// and must be called out.
+    #[test]
+    fn a_punycode_sender_domain_is_not_security_ok_and_is_called_out() {
+        let verdict = MessageVerdict {
+            spf_pass: Some(true),
+            dmarc_pass: Some(true),
+            from_domain_is_punycode: true,
+            ..Default::default()
+        };
+        assert!(!security_is_ok(Some(&verdict)));
+        assert!(summarize_verdict(Some(&verdict)).contains("xn--"));
+    }
+
+    /// A check that couldn't finish is neither a pass nor a fail.
+    #[test]
+    fn a_dkim_check_that_could_not_finish_reads_as_such() {
+        let verdict = MessageVerdict { dkim_checked: true, dkim_temp_error: true, ..Default::default() };
+        assert!(summarize_verdict(Some(&verdict)).contains("DKIM: couldn't check"));
+        assert!(security_is_ok(Some(&verdict)), "an offline moment must not turn the badge red");
+    }
+
+    /// An unchecked message isn't suspicious *because* it's unchecked.
+    #[test]
+    fn unchecked_dkim_does_not_turn_the_badge_red() {
+        let verdict = MessageVerdict { spf_pass: Some(true), dmarc_pass: Some(true), ..Default::default() };
         assert!(security_is_ok(Some(&verdict)));
     }
 

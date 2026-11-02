@@ -27,7 +27,10 @@ pub trait Daemon {
     /// The OAuth2 equivalent of `add_account` — the GUI runs the actual
     /// interactive Microsoft sign-in itself (no credential access
     /// needed for that part) and hands the resulting token here to be
-    /// verified and persisted. Same `manual_*`/`(bool, String)` shape.
+    /// verified and persisted. Same `manual_*` shape; the reply is
+    /// `(added, account_id, send_warning)` — a non-empty warning means the
+    /// account was added but the server wouldn't accept the login for
+    /// sending.
     fn add_oauth_account(
         &self,
         display_name: &str,
@@ -42,7 +45,27 @@ pub trait Daemon {
         manual_smtp_host: &str,
         manual_smtp_port: u16,
         manual_smtp_implicit_tls: bool,
-    ) -> zbus::Result<(bool, String)>;
+    ) -> zbus::Result<(bool, String, String)>;
+
+    /// Replaces an OAuth account's stored token after a fresh interactive
+    /// sign-in. Verified against the real server as that account's own
+    /// username before anything is stored.
+    fn reauthenticate_oauth_account(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        refresh_token: &str,
+        expires_at: i64,
+    ) -> zbus::Result<bool>;
+
+    /// Ids of accounts whose stored credential can't currently be read.
+    fn credential_problems(&self) -> zbus::Result<Vec<String>>;
+
+    /// Emitted by the daemon, once per outage, when an account's saved
+    /// sign-in stops working mid-session (a revoked token, a changed
+    /// password).
+    #[zbus(signal)]
+    fn credential_problem(&self, account_id: String, reason: String) -> zbus::Result<()>;
 
     fn has_account(&self) -> zbus::Result<bool>;
 

@@ -279,7 +279,7 @@ impl TabStripRow {
     /// clears the pulse the moment both are true, derived from state
     /// rather than wired into each individual "you might now be
     /// looking at this" interaction (click, Ctrl+Tab, window refocus,
-    /// …) separately, per the same memory doc's resolved approach.
+    /// …) separately.
     fn maybe_clear_notification(&mut self) {
         if self.currently_viewed() {
             self.has_new_mail = false;
@@ -302,7 +302,7 @@ impl TabStripRow {
         if self.muted {
             return;
         }
-        let Ok(db) = store::open() else { return };
+        let Ok(db) = store::open_read_only() else { return };
         let Ok(folders) = store::list_folders(&db, &self.account_id) else { return };
 
         let mut any_arrival = false;
@@ -355,13 +355,26 @@ impl TabStripRow {
     /// account — one summarized slot per account, same convention most
     /// mail clients use rather than piling up one per message.
     fn notify_new_mail(&self, folder: &str, message: &store::MessageSummary) {
+        // Sender and subject are sender-controlled. Clean them the same way
+        // the daemon's notifier does, and — since `GNotification` hides
+        // which backend will render this, and some servers interpret body
+        // markup — strip markup-significant characters so a subject can't
+        // style itself, add a link, or load an image. See
+        // `candor_core::body::notification_plain_text`.
+        let clean = |s: &str| candor_core::body::notification_plain_text(s);
         let title = message
             .from_name
-            .clone()
+            .as_deref()
+            .map(clean)
             .filter(|n| !n.is_empty())
-            .or_else(|| message.from_address.clone())
+            .or_else(|| message.from_address.as_deref().map(clean).filter(|a| !a.is_empty()))
             .unwrap_or_else(|| "New mail".to_string());
-        let body = message.subject.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "(no subject)".to_string());
+        let body = message
+            .subject
+            .as_deref()
+            .map(clean)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(no subject)".to_string());
 
         let notification = gio::Notification::new(&title);
         notification.set_body(Some(&body));
@@ -387,5 +400,32 @@ pub(crate) fn tab_color_css_class(color: TabColor) -> &'static str {
         TabColor::Teal => "candor-color-teal",
         TabColor::Pink => "candor-color-pink",
         TabColor::Yellow => "candor-color-yellow",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Tripwire. The GUI builds its new-mail notification with
+    /// `GNotification`, which doesn't expose whether the server will
+    /// interpret body markup, so the sender-controlled title and subject
+    /// must be run through `notification_plain_text` (which strips the
+    /// characters markup needs) before they go in. A real `GNotification`
+    /// can't be inspected in a unit test, so this guards the source: if the
+    /// notifier ever stops cleaning that text, a subject could style itself
+    /// or carry a link/image on a `body-markup` server.
+    #[test]
+    fn notification_text_is_cleaned() {
+        let src = include_str!("tab_strip_row.rs");
+        let body: String = src
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(l))
+            .skip_while(|l| !l.contains("fn notify_new_mail"))
+            .take_while(|l| !l.contains("send_notification"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let title_cleaned = body.contains("notification_plain_text");
+        assert!(title_cleaned, "notify_new_mail must run sender text through notification_plain_text");
+        // Neither field may reach the notification raw.
+        assert!(!body.contains("from_name\n") || body.contains(".map(clean)"), "sender name must be cleaned");
     }
 }

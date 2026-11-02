@@ -1,9 +1,8 @@
 //! Turns `richtext::Segment`s into a real, populated `GtkTextBuffer` —
 //! and the click handling that goes with it: looking up which link (if
 //! any) sits under a click, and building the per-link "where does this
-//! actually go" confirmation text. This is the GTK-side half of the
-//! rewrite away from rasterizing the message body with litehtml; the
-//! other half (`richtext`) only produces plain data so the (comparatively
+//! actually go" confirmation text. This is the GTK-side half of message
+//! rendering; the other half (`richtext`) only produces plain data so the (comparatively
 //! expensive) HTML walk can still happen off the main thread — none of
 //! this module's types are safe to touch off it, since `GtkTextBuffer`
 //! and friends are not thread-safe.
@@ -104,7 +103,7 @@ impl NamedTags {
             // Unlike `style` (genuinely a `PangoStyle`-typed property),
             // `weight` is a plain `gint` at the GObject level — handing
             // it the `pango::Weight` enum directly panics at runtime
-            // ("expected: 'gint', got: 'PangoWeight'"), confirmed live.
+            // ("expected: 'gint', got: 'PangoWeight'").
             // `PANGO_WEIGHT_BOLD` is a stable part of Pango's public API.
             bold: make("rt-bold", &[("weight", &PANGO_WEIGHT_BOLD)]),
             italic: make("rt-italic", &[("style", &pango::Style::Italic)]),
@@ -188,6 +187,16 @@ pub fn href_at(view: &gtk::TextView, x: f64, y: f64) -> Option<String> {
     })
 }
 
+/// Whether a link from a message may be handed to the desktop's opener:
+/// absolute `http`, `https` or `mailto` only. Anything else — a relative
+/// path (which the opener treats as a local file), `file:`, or a scheme
+/// with a registered handler such as `ssh:`/`magnet:`/`sip:` — is refused.
+pub fn is_openable_link(href: &str) -> bool {
+    // `Url::parse` quietly ignores surrounding whitespace, but the opener
+    // would receive it verbatim — so a padded string is not a clean URL.
+    href == href.trim() && url::Url::parse(href).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "mailto"))
+}
+
 /// The registrable domain (eTLD+1 — e.g. `accounts.google.com` ->
 /// `google.com`) called out on its own line, so a look-alike subdomain
 /// or lookalike path can't visually bury the part that actually
@@ -220,6 +229,9 @@ pub fn describe_link_destination(url: &str, warning: Option<&LinkWarning>) -> St
             LinkWarningReason::PunycodeDomain => "⚠ This link's domain contains non-Latin \
                 characters (punycode) — double-check it's the site you expect.\n\n"
                 .to_string(),
+            LinkWarningReason::IpAddressTarget => "⚠ This link goes to a bare IP address \
+                instead of a named website — legitimate mail almost never does that.\n\n"
+                .to_string(),
         };
         out.push_str(&note);
     }
@@ -227,7 +239,7 @@ pub fn describe_link_destination(url: &str, warning: Option<&LinkWarning>) -> St
     let display_url = strip_display_only_tracking_params(url);
     // Bracket just the *first* occurrence of the host — the real one,
     // appearing right after the scheme. A tracking-wrapped link
-    // (confirmed live, a real Amazon example) can legitimately contain
+    // can legitimately contain
     // the same host string again later, URL-encoded inside a query
     // param pointing at the real destination; replacing every
     // occurrence would bracket that one too and imply there are two
@@ -252,8 +264,7 @@ pub fn host_only_url(url: &str) -> Option<String> {
 }
 
 /// `GtkAlertDialog`'s detail text wraps at word boundaries, same as any
-/// label — but a tracking-wrapped URL (confirmed live: a real Amazon
-/// click-tracking link) is often one giant run of non-whitespace
+/// label — but a tracking-wrapped URL is often one giant run of non-whitespace
 /// characters with no word boundaries at all, so nothing in the string
 /// is wrappable and the whole dialog just grows to fit it on one
 /// enormous line instead. Force line breaks at a fixed width so long
@@ -324,9 +335,9 @@ mod tests {
         assert!(desc.contains("GOING TO: google.co.uk"), "{desc}");
     }
 
-    /// Confirmed live: a real Amazon tracking-wrapped link (one long run
-    /// of non-whitespace characters, no spaces or hyphens to break at)
-    /// made `GtkAlertDialog` grow to the width of the entire string
+    /// A tracking-wrapped link (one long run of non-whitespace
+    /// characters, no spaces or hyphens to break at) makes
+    /// `GtkAlertDialog` grow to the width of the entire string
     /// instead of wrapping, since word-boundary wrapping has nothing to
     /// work with on a string with no word boundaries at all.
     #[test]
@@ -339,6 +350,20 @@ mod tests {
         // dialog's rendered width) while reading as more than 70 bytes.
         let longest_line = desc.lines().map(|l| l.chars().count()).max().unwrap_or(0);
         assert!(longest_line <= 70, "longest line was {longest_line} chars: {desc}");
+    }
+
+    #[test]
+    fn only_web_and_mail_links_are_openable() {
+        for ok in ["https://example.com/a", "http://example.com", "mailto:a@b.example"] {
+            assert!(is_openable_link(ok), "{ok}");
+        }
+        for bad in [
+            "/home/user/Downloads/x.html", "Downloads/x.sh", "file:///etc/passwd", "ssh://host/",
+            "magnet:?xt=urn:btih:1", "sip:x@y.example", "javascript:alert(1)", "", "//evil.example/x",
+            "HTTPS//broken", " https://example.com", "https://example.com\n",
+        ] {
+            assert!(!is_openable_link(bad), "{bad:?}");
+        }
     }
 
     #[test]
@@ -372,7 +397,7 @@ mod tests {
 
     #[test]
     fn only_the_real_host_is_bracketed_in_the_full_link_not_a_later_encoded_lookalike() {
-        // Shaped like the real Amazon tracking link that prompted this:
+        // Shaped like a real-world click-tracking link:
         // the real host appears once right after the scheme, and the
         // same host string appears again later, URL-encoded, inside a
         // query param pointing at the actual destination.

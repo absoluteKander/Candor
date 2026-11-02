@@ -1,4 +1,4 @@
-use candor_core::inspect::{self, AttachmentWarningReason, LinkWarningReason};
+use candor_core::inspect::{self, AttachmentWarningReason, AuthservTrust, LinkWarningReason};
 
 const EML: &str = concat!(
     "Authentication-Results: mx.example.com; spf=fail smtp.mailfrom=evil-domain.ru; ",
@@ -28,7 +28,7 @@ const EML: &str = concat!(
 
 #[tokio::test]
 async fn flags_a_phishing_style_message() {
-    let verdict = inspect::inspect(EML.as_bytes()).await.expect("inspect should not error");
+    let verdict = inspect::inspect(EML.as_bytes(), false, &AuthservTrust::trusting(&["example.com"])).await.expect("inspect should not error");
 
     assert_eq!(verdict.dkim_verified, None, "message has no DKIM-Signature at all");
     assert_eq!(verdict.spf_pass, Some(false), "Authentication-Results said spf=fail");
@@ -78,7 +78,7 @@ async fn clean_message_raises_no_warnings() {
         "Want to grab lunch tomorrow at noon?\r\n",
     );
 
-    let verdict = inspect::inspect(clean.as_bytes()).await.expect("inspect should not error");
+    let verdict = inspect::inspect(clean.as_bytes(), false, &AuthservTrust::default()).await.expect("inspect should not error");
 
     assert!(!verdict.sender_display_mismatch);
     assert!(!verdict.reply_to_mismatch);

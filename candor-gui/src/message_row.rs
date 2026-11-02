@@ -334,9 +334,9 @@ impl FactoryComponent for MessageRow {
 /// styling) into the list. Also run through `collapse_whitespace`,
 /// same as every other header-derived field now (see its doc comment):
 /// a raw `Subject` header is exactly the kind of thing that never goes
-/// through the HTML sanitizer at all, and confirmed live elsewhere
-/// that the invisible zero-width padding some automated email carries
-/// can hang GTK's text shaping outright, not just look ugly.
+/// through the HTML sanitizer at all, and the invisible zero-width
+/// padding some automated email carries can hang GTK's text shaping
+/// outright.
 fn subject_markup(m: &MessageSummary) -> String {
     let date = m.date.map(format_full_date).unwrap_or_default();
     let date_escaped = gtk::glib::markup_escape_text(&date);

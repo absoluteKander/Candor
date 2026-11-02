@@ -33,6 +33,11 @@ pub struct NewAccountRequest {
 
 pub enum AddAccountOutcome {
     Added(AccountConfig),
+    /// Added and usable for reading mail, but the server wouldn't accept
+    /// the OAuth login for *sending* — typically a mailbox with SMTP AUTH
+    /// disabled by its administrator. The string says why. See
+    /// `add_oauth_account`.
+    AddedWithoutSending(AccountConfig, String),
     /// Autodiscovery found nothing usable; caller should prompt for
     /// manual server settings and retry with `manual` set.
     NeedsManualSettings,
@@ -139,7 +144,13 @@ pub async fn add_oauth_account(req: NewOAuthAccountRequest) -> Result<AddAccount
     .await
     .context("IMAP verification failed")?;
 
-    connect::test_smtp(
+    // Reading mail is verified strictly (above); sending is checked but
+    // only warned about. A mailbox whose administrator has disabled SMTP
+    // client authentication is a perfectly good mailbox to read, and
+    // refusing to add it at all (as this used to) left no way in. New
+    // accounts start locked anyway, and a send attempt will fail with the
+    // server's own reason.
+    let smtp_warning = connect::test_smtp(
         &settings.smtp_host,
         settings.smtp_port,
         settings.smtp_security,
@@ -148,13 +159,66 @@ pub async fn add_oauth_account(req: NewOAuthAccountRequest) -> Result<AddAccount
         AuthMethod::OAuthMicrosoft,
     )
     .await
-    .context("SMTP verification failed")?;
+    .err()
+    .map(|e| format!("{e:#}"));
 
     let id = reserve_id(&req.email)?;
     oauth::store_initial_token(&id, &req.access_token, &req.refresh_token, req.expires_at)
         .context("storing OAuth token in the OS keyring")?;
 
-    finish_adding(id, req.email, req.display_name, req.username, settings, AuthMethod::OAuthMicrosoft)
+    let outcome =
+        finish_adding(id, req.email, req.display_name, req.username, settings, AuthMethod::OAuthMicrosoft)?;
+    Ok(match (outcome, smtp_warning) {
+        (AddAccountOutcome::Added(account), Some(warning)) => {
+            AddAccountOutcome::AddedWithoutSending(account, warning)
+        }
+        (outcome, _) => outcome,
+    })
+}
+
+/// Replaces an existing OAuth account's stored token after a fresh
+/// interactive sign-in — what to do when the refresh token has been
+/// revoked or has expired, instead of removing the account (and losing
+/// its local data) just to add it back. The new token is verified against
+/// the real server *as this account's own username* before anything is
+/// stored, so signing in as a different Microsoft account can't swap
+/// someone else's mailbox in under this one.
+pub async fn reauthenticate_oauth_account(
+    account_id: &str,
+    access_token: Zeroizing<String>,
+    refresh_token: Zeroizing<String>,
+    expires_at: i64,
+) -> Result<AccountConfig> {
+    let account = list_accounts()?
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .with_context(|| format!("no account '{account_id}' configured"))?;
+    check_reauthenticable(&account)?;
+
+    connect::test_imap(
+        &account.imap_host,
+        account.imap_port,
+        account.imap_security,
+        &account.username,
+        &access_token,
+        AuthMethod::OAuthMicrosoft,
+    )
+    .await
+    .context("the new sign-in was not accepted for this account")?;
+
+    oauth::store_initial_token(&account.id, &access_token, &refresh_token, expires_at)
+        .context("storing OAuth token in the OS keyring")?;
+    Ok(account)
+}
+
+/// Only an OAuth account has a token to replace. A password account's
+/// keyring entry holds its password; overwriting that with a JSON token
+/// would lock it out with no obvious cause.
+fn check_reauthenticable(account: &AccountConfig) -> Result<()> {
+    if account.auth_method != AuthMethod::OAuthMicrosoft {
+        bail!("account '{}' signs in with a password, not Microsoft OAuth", account.id);
+    }
+    Ok(())
 }
 
 /// Claims this email's account id, failing if one's already configured
@@ -169,7 +233,7 @@ fn reserve_id(email: &str) -> Result<String> {
         // assumption the keyring and the local SQLite index make
         // about `account_id` being a unique key. Rejected here,
         // before anything is written, rather than left to surface
-        // confusingly later.
+        // later.
         bail!("an account for {} is already configured", id);
     }
     Ok(id)
@@ -186,44 +250,53 @@ fn finish_adding(
     settings: ServerSettings,
     auth_method: AuthMethod,
 ) -> Result<AddAccountOutcome> {
-    let mut app_config = config::load().context("loading existing config")?;
+    let account = config::update(|app_config| {
+        // Re-checked under the config lock: `reserve_id`'s check ran
+        // earlier, without it, so two adds of the same address racing
+        // each other could both have passed it.
+        if app_config.accounts.iter().any(|a| a.id == id) {
+            bail!("an account for {} is already configured", id);
+        }
 
-    // The very first account ever added starts as the default tab —
-    // there's nothing else for that to mean yet. Later accounts stay
-    // non-default until the user explicitly changes it in Settings.
-    // Tab order appends to the end, in whatever order accounts were
-    // added — also only ever changed afterward through Settings, not
-    // automatically.
-    let is_default = app_config.accounts.is_empty();
-    let tab_order = app_config.accounts.len() as u32;
+        // The very first account ever added starts as the default tab —
+        // there's nothing else for that to mean yet. Later accounts stay
+        // non-default until the user explicitly changes it in Settings.
+        // Tab order appends to the end, in whatever order accounts were
+        // added — also only ever changed afterward through Settings, not
+        // automatically.
+        let is_default = app_config.accounts.is_empty();
+        let tab_order = app_config.accounts.len() as u32;
 
-    let account = AccountConfig {
-        id,
-        email,
-        display_name,
-        imap_host: settings.imap_host,
-        imap_port: settings.imap_port,
-        imap_security: settings.imap_security,
-        smtp_host: settings.smtp_host,
-        smtp_port: settings.smtp_port,
-        smtp_security: settings.smtp_security,
-        username,
-        // Locked by default — see `AccountConfig::locked`'s doc
-        // comment for why.
-        locked: true,
-        // Unmuted by default — see `AccountConfig::muted`'s doc comment
-        // for why this one doesn't mirror `locked`'s default-closed
-        // stance.
-        muted: false,
-        tab_order,
-        color: default_color_for(tab_order),
-        short_name: String::new(),
-        is_default,
-        auth_method,
-    };
-
-    app_config.accounts.push(account.clone());
-    config::save(&app_config).context("saving account config")?;
+        let account = AccountConfig {
+            id,
+            email,
+            display_name,
+            imap_host: settings.imap_host,
+            imap_port: settings.imap_port,
+            imap_security: settings.imap_security,
+            smtp_host: settings.smtp_host,
+            smtp_port: settings.smtp_port,
+            smtp_security: settings.smtp_security,
+            username,
+            // Locked by default — see `AccountConfig::locked`'s doc
+            // comment for why.
+            locked: true,
+            // Unmuted by default — see `AccountConfig::muted`'s doc comment
+            // for why this one doesn't mirror `locked`'s default-closed
+            // stance.
+            muted: false,
+            tab_order,
+            color: default_color_for(tab_order),
+            short_name: String::new(),
+            is_default,
+            auth_method,
+            trusted_authserv_ids: Vec::new(),
+            save_sent_copy: None,
+        };
+        app_config.accounts.push(account.clone());
+        Ok(account)
+    })
+    .context("saving account config")?;
 
     Ok(AddAccountOutcome::Added(account))
 }
@@ -243,17 +316,17 @@ pub fn list_accounts() -> Result<Vec<AccountConfig>> {
 /// there (e.g. the entry was already gone) does not block clearing
 /// the config.
 pub fn remove_account(account_id: &str) -> Result<bool> {
-    let mut cfg = config::load().context("loading config")?;
-    let Some(index) = cfg.accounts.iter().position(|a| a.id == account_id) else {
+    let removed = config::update(|cfg| {
+        Ok(cfg.accounts.iter().position(|a| a.id == account_id).map(|index| cfg.accounts.remove(index)))
+    })
+    .context("saving config after removing account")?;
+
+    let Some(account) = removed else {
         return Ok(false);
     };
-    let account = cfg.accounts.remove(index);
-
     if let Err(e) = CredentialStore::delete_password(&account.id) {
         tracing::warn!(error = %e, account = %account.id, "failed to delete credential from keyring");
     }
-
-    config::save(&cfg).context("saving config after removing account")?;
     Ok(true)
 }
 
@@ -288,4 +361,43 @@ fn default_color_for(tab_order: u32) -> TabColor {
         TabColor::Yellow,
     ];
     PALETTE[tab_order as usize % PALETTE.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(auth_method: AuthMethod) -> AccountConfig {
+        AccountConfig {
+            id: "someone_example_com".into(),
+            email: "someone@example.com".into(),
+            display_name: String::new(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_security: Security::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_security: Security::ImplicitTls,
+            username: "someone@example.com".into(),
+            locked: true,
+            muted: false,
+            tab_order: 0,
+            color: TabColor::Blue,
+            short_name: String::new(),
+            is_default: true,
+            auth_method,
+            trusted_authserv_ids: Vec::new(),
+            save_sent_copy: None,
+        }
+    }
+
+    /// A password account's keyring entry *is* its password; re-signing-in
+    /// stores a JSON token under the same key. Letting that run against a
+    /// password account would overwrite the password and lock the account
+    /// out with no visible cause.
+    #[test]
+    fn only_oauth_accounts_can_be_signed_in_again() {
+        assert!(check_reauthenticable(&account(AuthMethod::OAuthMicrosoft)).is_ok());
+        assert!(check_reauthenticable(&account(AuthMethod::Password)).is_err());
+    }
 }

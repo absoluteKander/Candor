@@ -27,14 +27,14 @@ pub async fn test_imap(
             .build()
             .context("building TLS connector")?;
 
-        let client = match security {
-            Security::ImplicitTls => imap::connect((host.as_str(), port), host.as_str(), &tls)
-                .map_err(|e| anyhow!("IMAP connect failed: {e}"))?,
-            Security::StartTls => {
-                imap::connect_starttls((host.as_str(), port), host.as_str(), &tls)
-                    .map_err(|e| anyhow!("IMAP STARTTLS connect failed: {e}"))?
-            }
-        };
+        let (client, _io) = crate::sync::connect_client(
+            &host,
+            port,
+            security,
+            &tls,
+            crate::sync::IMAP_CONNECT_TIMEOUT,
+            crate::sync::IMAP_IO_TIMEOUT,
+        )?;
 
         let mut session = match auth_method {
             AuthMethod::Password => client

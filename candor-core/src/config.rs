@@ -5,14 +5,21 @@
 //! file on disk — they live in the OS secret service (keyring) and are
 //! looked up at connect time via `CredentialStore`.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 const KEYRING_SERVICE: &str = "candor";
+
+/// The GUI's application id, which is also the well-known name it owns on
+/// the session bus while it's running. Both the GUI (to register under it)
+/// and the daemon (to tell whether a window is open) use this one
+/// constant, so they can't drift apart.
+pub const GUI_APP_ID: &str = "dev.candor.gui";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Security {
@@ -131,6 +138,21 @@ pub struct AccountConfig {
     /// See `AuthMethod`'s own doc comment.
     #[serde(default)]
     pub auth_method: AuthMethod,
+    /// Extra `Authentication-Results` server names to believe for this
+    /// account, on top of the built-in table of well-known providers (see
+    /// `inspect::AuthservTrust`). Empty for nearly everyone; only needed
+    /// for a provider Candor doesn't know, and set by editing
+    /// `accounts.toml` directly. Without a match, SPF/DMARC show as
+    /// unknown rather than trusting a header anyone could have written.
+    #[serde(default)]
+    pub trusted_authserv_ids: Vec<String>,
+    /// Whether Candor files a copy of each sent message in this account's
+    /// Sent folder itself. `None` (the default) decides by provider — see
+    /// `send::should_save_sent_copy`. Set it explicitly in `accounts.toml`
+    /// if a provider's behavior isn't what that guesses: `false` if you
+    /// see every sent message twice, `true` if Sent stays empty.
+    #[serde(default)]
+    pub save_sent_copy: Option<bool>,
 }
 
 fn default_locked() -> bool {
@@ -166,8 +188,9 @@ pub struct AppSettings {
     /// Retention for the searchable body cache (`message_bodies` —
     /// see `store::evict_expired_bodies`): non-exempt cached bodies
     /// older than this many days (since the message's own date, not
-    /// when it was cached) are evicted. `None` disables the age-based
-    /// cap. Unlike `bulk_select_threshold`/`signature`, this one *is*
+    /// when it was cached) are evicted. `None` means the default
+    /// (`DEFAULT_BODY_CACHE_MAX_AGE_DAYS`); `Some(0)` disables the cap.
+    /// Also applies, by file age, to the reading-pane cache. Unlike `bulk_select_threshold`/`signature`, this one *is*
     /// read by the daemon (its background push loop runs the retention
     /// sweep), not GUI-only.
     #[serde(default)]
@@ -208,13 +231,57 @@ pub struct AppSettings {
     /// message read, on top of the flash-to-it-in-the-list behavior it
     /// always does. Default `false`: clicking a notification is
     /// deliberately never itself a "read" action anywhere else in this
-    /// app (same as switching tabs or panes), and whether a passive
-    /// notification click should be the one exception is explicitly
-    /// left to the user rather than assumed either way — see this
-    /// field's own design discussion for the user's exact framing
-    /// ("im not opposed to it, but its not our decision").
+    /// app (same as switching tabs or panes), so whether a passive
+    /// notification click should be the one exception is left as an
+    /// explicit user setting rather than assumed either way.
     #[serde(default)]
     pub mark_read_on_notification_click: bool,
+    /// Whether opening a message may verify its DKIM signature locally.
+    /// **Off by default, and it has to stay that way**: verification
+    /// looks up `<selector>._domainkey.<domain>` in DNS, and both the
+    /// selector and the domain are chosen by the sender — so a sender who
+    /// runs their own DNS can sign every recipient's copy with a unique
+    /// selector and learn exactly who opened it, and when. That is the
+    /// same "tell the sender you read it" leak this app blocks for
+    /// images, delivered over DNS instead, so it only ever happens as an
+    /// explicit user choice.
+    #[serde(default)]
+    pub verify_dkim_locally: bool,
+}
+
+/// Defaults for the three local-cache bounds. A cache that grows without
+/// limit isn't "bounded local data", so these apply unless the user says
+/// otherwise — and `0` in Settings means "no limit" explicitly, which is
+/// stored as `Some(0)`; an *absent* setting (`None`, including every
+/// config file written before these defaults existed) means "use the
+/// default", never "unlimited".
+pub const DEFAULT_BODY_CACHE_MAX_AGE_DAYS: u32 = 90;
+pub const DEFAULT_BODY_CACHE_MAX_BYTES: u64 = 500_000_000;
+pub const DEFAULT_READING_CACHE_MAX_BYTES: u64 = 500_000_000;
+
+fn effective_limit(setting: Option<u64>, default: u64) -> Option<u64> {
+    match setting {
+        None => Some(default),
+        Some(0) => None,
+        Some(n) => Some(n),
+    }
+}
+
+impl AppSettings {
+    /// What the retention sweep actually enforces: `None` only if the
+    /// user explicitly chose "no limit".
+    pub fn effective_body_cache_max_age_days(&self) -> Option<u32> {
+        effective_limit(self.body_cache_max_age_days.map(u64::from), DEFAULT_BODY_CACHE_MAX_AGE_DAYS.into())
+            .map(|v| v as u32)
+    }
+
+    pub fn effective_body_cache_max_bytes(&self) -> Option<u64> {
+        effective_limit(self.body_cache_max_bytes, DEFAULT_BODY_CACHE_MAX_BYTES)
+    }
+
+    pub fn effective_reading_cache_max_bytes(&self) -> Option<u64> {
+        effective_limit(self.reading_cache_max_bytes, DEFAULT_READING_CACHE_MAX_BYTES)
+    }
 }
 
 fn default_bulk_select_threshold() -> usize {
@@ -231,6 +298,7 @@ impl Default for AppSettings {
             idle_timeout_minutes: None,
             reading_cache_max_bytes: None,
             mark_read_on_notification_click: false,
+            verify_dkim_locally: false,
         }
     }
 }
@@ -270,20 +338,76 @@ pub fn config_path() -> Result<PathBuf> {
 }
 
 pub fn load() -> Result<AppConfig> {
-    let path = config_path()?;
+    load_from(&config_path()?)
+}
+
+fn load_from(path: &Path) -> Result<AppConfig> {
     if !path.exists() {
         return Ok(AppConfig::default());
     }
-    let raw = std::fs::read_to_string(&path)
+    let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading config at {}", path.display()))?;
     toml::from_str(&raw).context("parsing accounts.toml")
 }
 
-pub fn save(config: &AppConfig) -> Result<()> {
-    let dir = config_dir()?;
-    create_private_dir_all(&dir)?;
-    let raw = toml::to_string_pretty(config).context("serializing accounts.toml")?;
-    write_private(&config_path()?, raw.as_bytes())
+/// The one way to change `accounts.toml`: re-reads it *under an exclusive
+/// lock*, applies `f`, and writes the result back atomically. Both
+/// processes (the GUI for display settings, the daemon for lock/mute and
+/// account add/remove) change this file, and a bare load → modify → save
+/// from two places lets one overwrite the other's change — losing, say, a
+/// lock toggle, which is the one setting that has to be exactly what the
+/// user last clicked. If `f` fails, nothing is written.
+pub fn update<T>(f: impl FnOnce(&mut AppConfig) -> Result<T>) -> Result<T> {
+    update_at(&config_path()?, f)
+}
+
+fn update_at<T>(path: &Path, f: impl FnOnce(&mut AppConfig) -> Result<T>) -> Result<T> {
+    if let Some(dir) = path.parent() {
+        create_private_dir_all(dir)?;
+    }
+    let lock_path = path.with_extension("toml.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    // Blocks until any other holder (either process) is done; released
+    // when `lock` is dropped, including on every early return below.
+    lock.lock().with_context(|| format!("locking {}", lock_path.display()))?;
+
+    let mut config = load_from(path)?;
+    let result = f(&mut config)?;
+    let raw = toml::to_string_pretty(&config).context("serializing accounts.toml")?;
+    write_private_atomic(path, raw.as_bytes())?;
+    Ok(result)
+}
+
+/// Writes `contents` to `path` via a temp file in the same directory and
+/// a `rename` over the target, so a reader never observes a truncated or
+/// empty file mid-write — which `load` would otherwise parse as "no
+/// accounts configured". Owner-only (`0600`) from the moment it's
+/// created, not tightened afterward.
+fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        file.write_all(contents).with_context(|| format!("writing {}", tmp.display()))?;
+        file.sync_all().with_context(|| format!("syncing {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Looks up and stores account secrets (passwords, OAuth tokens) in the
@@ -360,5 +484,206 @@ mod security_regression_tests {
         write_private(&path, b"test content").unwrap();
         assert_eq!(mode_of(&path), 0o600, "file permissions were not tightened");
         std::fs::remove_file(&path).ok();
+    }
+}
+
+#[cfg(test)]
+mod privacy_default_tests {
+    use super::*;
+
+    /// The opt-in default is a privacy promise (see
+    /// `AppSettings::verify_dkim_locally`), so it's pinned from both
+    /// directions: a fresh config, and an existing config file written
+    /// before the setting existed — which must not silently enable it.
+    #[test]
+    fn dkim_lookups_are_off_for_new_and_pre_existing_configs() {
+        assert!(!AppSettings::default().verify_dkim_locally);
+        assert!(!AppConfig::default().settings.verify_dkim_locally);
+
+        let old_file: AppConfig = toml::from_str("[settings]\nbulk_select_threshold = 4\n").unwrap();
+        assert!(!old_file.settings.verify_dkim_locally);
+        let empty: AppConfig = toml::from_str("").unwrap();
+        assert!(!empty.settings.verify_dkim_locally);
+    }
+}
+
+#[cfg(test)]
+mod write_safety_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    fn scratch_config_path(label: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "candor_cfg_{label}_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        dir.join("accounts.toml")
+    }
+
+    fn account(i: usize) -> AccountConfig {
+        AccountConfig {
+            id: format!("account_{i}"),
+            email: format!("user{i}@example.com"),
+            display_name: format!("User {i}"),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_security: Security::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_security: Security::ImplicitTls,
+            username: format!("user{i}@example.com"),
+            locked: true,
+            muted: false,
+            tab_order: i as u32,
+            color: TabColor::Blue,
+            short_name: String::new(),
+            is_default: i == 0,
+            auth_method: AuthMethod::Password,
+            trusted_authserv_ids: Vec::new(),
+            save_sent_copy: None,
+        }
+    }
+
+    /// Guards the lost-update bug: two read-modify-write cycles that
+    /// overlap used to silently drop one of the changes. Each thread
+    /// opens its own file handle, so this exercises the same
+    /// cross-process exclusion `flock` gives the GUI and the daemon.
+    #[test]
+    fn concurrent_updates_never_lose_a_change() {
+        let path = Arc::new(scratch_config_path("lost_update"));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let path = Arc::clone(&path);
+                std::thread::spawn(move || {
+                    for _ in 0..40 {
+                        update_at(&path, |cfg| {
+                            cfg.settings.bulk_select_threshold += 1;
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let final_value = load_from(&path).unwrap().settings.bulk_select_threshold;
+        assert_eq!(final_value, 4 + 8 * 40, "some updates were lost");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// Guards the "empty file means no accounts" hazard: `load` is
+    /// deliberately unlocked (reads are frequent), so the *write* has
+    /// to be atomic — a truncate-then-write is observable half-done.
+    #[test]
+    fn a_reader_never_sees_a_partial_or_empty_config() {
+        let path = scratch_config_path("atomic");
+        update_at(&path, |cfg| {
+            cfg.accounts = (0..40).map(account).collect();
+            Ok(())
+        })
+        .unwrap();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (path, stop) = (path.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    update_at(&path, |cfg| {
+                        cfg.settings.bulk_select_threshold += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            })
+        };
+
+        for i in 0..3000 {
+            let cfg = load_from(&path).unwrap_or_else(|e| panic!("read {i} saw a broken file: {e:#}"));
+            assert_eq!(cfg.accounts.len(), 40, "read {i} saw a partial file");
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_failed_update_writes_nothing_and_leaves_no_temp_files() {
+        let path = scratch_config_path("failed");
+        update_at(&path, |cfg| {
+            cfg.settings.signature = "kept".into();
+            Ok(())
+        })
+        .unwrap();
+
+        let result: Result<()> = update_at(&path, |cfg| {
+            cfg.settings.signature = "should not be saved".into();
+            anyhow::bail!("nope")
+        });
+        assert!(result.is_err());
+        assert_eq!(load_from(&path).unwrap().settings.signature, "kept");
+
+        let strays: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "temp files left behind: {strays:?}");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn config_and_lock_files_are_owner_only() {
+        let path = scratch_config_path("mode");
+        update_at(&path, |_| Ok(())).unwrap();
+        for f in [path.clone(), path.with_extension("toml.lock")] {
+            let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} has mode {mode:o}", f.display());
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+}
+
+#[cfg(test)]
+mod retention_default_tests {
+    use super::*;
+
+    /// Guards "local data is bounded": before this, an unset limit meant
+    /// *unlimited* — the default state of every install was unbounded
+    /// growth, contradicting the README.
+    #[test]
+    fn unset_limits_mean_the_defaults_not_unlimited() {
+        let s = AppSettings::default();
+        assert_eq!(s.effective_body_cache_max_age_days(), Some(DEFAULT_BODY_CACHE_MAX_AGE_DAYS));
+        assert_eq!(s.effective_body_cache_max_bytes(), Some(DEFAULT_BODY_CACHE_MAX_BYTES));
+        assert_eq!(s.effective_reading_cache_max_bytes(), Some(DEFAULT_READING_CACHE_MAX_BYTES));
+    }
+
+    /// A config file from before these defaults existed has no such
+    /// fields at all; it must pick up the defaults too, not stay
+    /// unlimited because it predates them.
+    #[test]
+    fn config_files_written_before_the_defaults_pick_them_up() {
+        let old: AppConfig = toml::from_str("[settings]\nbulk_select_threshold = 4\n").unwrap();
+        assert_eq!(old.settings.effective_body_cache_max_age_days(), Some(90));
+        assert_eq!(old.settings.effective_reading_cache_max_bytes(), Some(500_000_000));
+    }
+
+    #[test]
+    fn explicit_zero_means_no_limit_and_explicit_values_are_respected() {
+        let s = AppSettings {
+            body_cache_max_age_days: Some(0),
+            body_cache_max_bytes: Some(0),
+            reading_cache_max_bytes: Some(123),
+            ..AppSettings::default()
+        };
+        assert_eq!(s.effective_body_cache_max_age_days(), None);
+        assert_eq!(s.effective_body_cache_max_bytes(), None);
+        assert_eq!(s.effective_reading_cache_max_bytes(), Some(123));
     }
 }
