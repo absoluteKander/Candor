@@ -139,6 +139,9 @@ enum Msg {
     /// An `AccountTab`'s lock state actually changed — relayed back
     /// down into the matching strip row so its icon stays accurate.
     SyncStripLocked(String, bool),
+    /// An account's unread count changed — see
+    /// `AccountTabOutput::UnreadChanged`.
+    RecheckStripMail(String),
     /// The real window's OS-level focus changed — broadcast to every
     /// strip row (see `tab_strip_row`'s `window_focused` doc comment).
     WindowFocusChanged(bool),
@@ -427,6 +430,7 @@ impl AsyncComponent for App {
             |output| match output {
                 AccountTabOutput::Removed(id) => Msg::AccountRemoved(id),
                 AccountTabOutput::LockChanged(id, locked) => Msg::SyncStripLocked(id, locked),
+                AccountTabOutput::UnreadChanged(id) => Msg::RecheckStripMail(id),
             },
         );
         let mut strip = FactoryVecDeque::builder().launch_default().forward(
@@ -618,6 +622,12 @@ impl AsyncComponent for App {
             Msg::RequestToggleLock(index) => {
                 let position = index.current_index();
                 self.tabs.send(position, account_tab::Msg::ToggleLocked);
+            }
+            Msg::RecheckStripMail(id) => {
+                let index = self.strip.iter().position(|row| row.account_id == id);
+                if let Some(index) = index {
+                    self.strip.send(index, tab_strip_row::TabStripRowMsg::CheckNewMail);
+                }
             }
             Msg::SyncStripLocked(id, locked) => {
                 let index = self.strip.iter().position(|row| row.account_id == id);
@@ -930,8 +940,12 @@ impl App {
                 root,
                 "Account added, but sending isn't available yet",
                 &format!(
-                    "You can read this account's mail. The server wouldn't accept the sign-in for \
-                     sending — often an administrator has turned off SMTP sign-in for the mailbox.\n\n{warning}"
+                    "You can read this account's mail, but the server wouldn't accept the sign-in \
+                     for sending. On a work or school account, an administrator may have turned \
+                     off SMTP sign-in for the mailbox. On a new personal Outlook.com account, \
+                     Microsoft sometimes restricts sending for a while. Nothing needs to be \
+                     re-added: once the server allows it, sending from this account just \
+                     works.\n\n{warning}"
                 ),
             )
             .await;

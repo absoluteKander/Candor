@@ -160,7 +160,7 @@ pub async fn add_oauth_account(req: NewOAuthAccountRequest) -> Result<AddAccount
     )
     .await
     .err()
-    .map(|e| format!("{e:#}"));
+    .map(|e| error_chain_text(&e));
 
     let id = reserve_id(&req.email)?;
     oauth::store_initial_token(&id, &req.access_token, &req.refresh_token, req.expires_at)
@@ -363,9 +363,44 @@ fn default_color_for(tab_order: u32) -> TabColor {
     PALETTE[tab_order as usize % PALETTE.len()]
 }
 
+/// Joins an error and its causes with ": ", like `{:#}`, but leaves out a
+/// cause whose text the message so far already contains. SMTP errors
+/// carry the server's reply in both the outer error and its source,
+/// which `{:#}` would print twice.
+fn error_chain_text(error: &anyhow::Error) -> String {
+    let mut text = String::new();
+    for cause in error.chain() {
+        let part = cause.to_string();
+        if text.contains(&part) {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&part);
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_chain_text_drops_a_repeated_server_reply() {
+        let reply = "5.7.139 Authentication unsuccessful [ABC123]";
+        let inner = anyhow::anyhow!("{reply}");
+        let error = inner.context(format!("permanent error (535): {reply}")).context("SMTP connection/auth failed");
+        let text = error_chain_text(&error);
+        assert_eq!(text, format!("SMTP connection/auth failed: permanent error (535): {reply}"));
+        assert_eq!(text.matches(reply).count(), 1);
+    }
+
+    #[test]
+    fn error_chain_text_keeps_distinct_causes() {
+        let error = anyhow::anyhow!("connection refused").context("SMTP connection/auth failed");
+        assert_eq!(error_chain_text(&error), "SMTP connection/auth failed: connection refused");
+    }
 
     fn account(auth_method: AuthMethod) -> AccountConfig {
         AccountConfig {

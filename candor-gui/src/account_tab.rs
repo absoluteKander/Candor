@@ -205,6 +205,10 @@ pub struct AccountTab {
     hover_deselect_generation: u64,
     /// `Some` when a message is open for reading, hiding the inbox list.
     reading: Option<ReadingPane>,
+    output: relm4::Sender<AccountTabOutput>,
+    /// Total unread across folders as of the last `reload()`, so
+    /// `UnreadChanged` is only sent when it actually changes.
+    last_unread_total: Option<u32>,
     /// `Some` when the compose screen is open (new message or reply).
     compose: Option<ComposeState>,
     /// One `TextBuffer` for the app's whole lifetime, bound to the
@@ -492,6 +496,12 @@ pub enum AccountTabOutput {
     /// `AccountTab` is the one that actually calls the daemon and
     /// knows whether the change really took.
     LockChanged(String, bool),
+    /// This account's total unread count changed since the last
+    /// `reload()` (a message was opened, marked, moved, …). `App` asks
+    /// the matching tab-strip row to re-check right away so its
+    /// new-mail pulse stops as soon as the new mail is read, instead of
+    /// waiting for the row's next poll.
+    UnreadChanged(String),
 }
 
 #[relm4::factory(pub, async)]
@@ -1500,6 +1510,8 @@ impl AsyncFactoryComponent for AccountTab {
         );
 
         let mut model = AccountTab {
+            output: sender.output_sender().clone(),
+            last_unread_total: None,
             window: init.window,
             status: String::new(),
             email,
@@ -1641,6 +1653,11 @@ impl AsyncFactoryComponent for AccountTab {
                     // where you clicked.
                     self.kb_pane = KeyboardPane::Folders;
                     self.kb_folder_index = index as usize;
+                    // Clicking a folder while reading (including the
+                    // folder already selected) goes back to that
+                    // folder's message list. A compose in progress is
+                    // left alone.
+                    self.close_reading();
                     self.reload();
                 }
             }
@@ -1788,6 +1805,10 @@ impl AccountTab {
         let Ok(db) = store::open_read_only() else { return };
 
         let infos = store::list_folders(&db, &account_id).unwrap_or_default();
+        let unread_total: u32 = infos.iter().map(|f| f.unread).sum();
+        if self.last_unread_total.replace(unread_total).is_some_and(|prev| prev != unread_total) {
+            let _ = self.output.send(AccountTabOutput::UnreadChanged(account_id.clone()));
+        }
         let mut displays: Vec<_> = infos.iter().map(folder_display::normalize).collect();
         displays.sort_by_key(folder_display::sort_key);
         let raw_names: Vec<String> = displays.iter().map(|d| d.raw_name.clone()).collect();

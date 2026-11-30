@@ -72,12 +72,17 @@ pub struct TabStripRow {
     /// this tab counts as "currently being looked at" — see
     /// `maybe_clear_notification`.
     window_focused: bool,
-    /// Last-observed unread count per folder (every folder except
-    /// Drafts/Sent, neither of which means anything as "new mail") —
+    /// Last-observed unread count per folder (only folders where
+    /// `counts_as_new_mail` is true) —
     /// per-folder rather than one combined total so a real new
     /// arrival's folder/uid can actually be looked up and reported,
     /// not just "something, somewhere, increased."
     last_unread_by_folder: HashMap<String, u32>,
+    /// Per-folder unread counts from just before the arrival that
+    /// started the current pulse. Once every folder is back at or
+    /// below these counts, the new mail has been read (or moved or
+    /// deleted) and the pulse stops, even if the tab never lost focus.
+    pulse_baseline: HashMap<String, u32>,
     selected: bool,
 }
 
@@ -220,6 +225,7 @@ impl FactoryComponent for TabStripRow {
             is_default: init.is_default,
             window_focused: true,
             last_unread_by_folder: HashMap::new(),
+            pulse_baseline: HashMap::new(),
             selected: init.selected,
         }
     }
@@ -230,7 +236,7 @@ impl FactoryComponent for TabStripRow {
                 let target = !self.muted;
                 self.muted = target;
                 if target {
-                    self.has_new_mail = false;
+                    self.clear_pulse();
                 }
                 let account_id = self.account_id.clone();
                 // Self-contained — see the module doc comment for why
@@ -282,15 +288,20 @@ impl TabStripRow {
     /// …) separately.
     fn maybe_clear_notification(&mut self) {
         if self.currently_viewed() {
-            self.has_new_mail = false;
+            self.clear_pulse();
         }
     }
 
-    /// Diffs this account's per-folder unread counts (every folder
-    /// except Drafts/Sent, neither of which means anything as "new
-    /// mail") against the last check — an increase in any one folder
-    /// sets `has_new_mail` (the in-app pulse, cleared only by
-    /// `maybe_clear_notification`). A real OS notification is scoped
+    fn clear_pulse(&mut self) {
+        self.has_new_mail = false;
+        self.pulse_baseline.clear();
+    }
+
+    /// Diffs this account's per-folder unread counts (only folders
+    /// where `counts_as_new_mail` is true) against the last check — an
+    /// increase in any one folder sets `has_new_mail` (the in-app
+    /// pulse, cleared by `maybe_clear_notification` or once the new
+    /// mail is read). A real OS notification is scoped
     /// *tighter* than the pulse: Inbox arrivals only (matching this
     /// project's long-standing promise that a new Junk/Promotions
     /// message shouldn't interrupt you at the OS level just because
@@ -307,8 +318,9 @@ impl TabStripRow {
 
         let mut any_arrival = false;
         let mut inbox_arrived = false;
+        let before = self.last_unread_by_folder.clone();
         for folder in &folders {
-            if matches!(folder.special_use.as_deref(), Some("\\Drafts") | Some("\\Sent")) {
+            if !counts_as_new_mail(&folder.name, folder.special_use.as_deref()) {
                 continue;
             }
             let previous = self.last_unread_by_folder.insert(folder.name.clone(), folder.unread);
@@ -326,7 +338,13 @@ impl TabStripRow {
         }
 
         if !any_arrival {
+            if self.has_new_mail && new_mail_all_read(&self.last_unread_by_folder, &self.pulse_baseline) {
+                self.clear_pulse();
+            }
             return;
+        }
+        if !self.has_new_mail {
+            self.pulse_baseline = before;
         }
         self.has_new_mail = true;
 
@@ -403,8 +421,111 @@ pub(crate) fn tab_color_css_class(color: TabColor) -> &'static str {
     }
 }
 
+/// Whether unread mail appearing in this folder means new mail arrived
+/// that's worth pulsing for. Inbox always counts, and so does any other
+/// folder by default, since server-side filters can deliver mail
+/// straight into a folder of the user's own without it ever touching
+/// the Inbox. Ignored:
+/// - Junk/Spam and Trash: never worth an alert, and Trash also fills
+///   up whenever an unread message is deleted.
+/// - Drafts and Sent: your own mail.
+/// - Archive/All Mail and Starred: fill up from your own actions
+///   (archiving or starring an unread message raises their count).
+/// - Gmail's All Mail and Important: extra copies of mail already
+///   counted in its real folder, whose read state can lag behind.
+///
+/// Servers without SPECIAL-USE tags are covered by matching the
+/// folder's last path segment against common Trash/Junk/Spam names.
+fn counts_as_new_mail(name: &str, special_use: Option<&str>) -> bool {
+    const IGNORED_TAGS: [&str; 8] =
+        ["\\Junk", "\\Trash", "\\Drafts", "\\Sent", "\\All", "\\Archive", "\\Flagged", "\\Important"];
+    const IGNORED_NAMES: [&str; 11] = [
+        "trash",
+        "bin",
+        "deleted",
+        "deleted items",
+        "deleted messages",
+        "junk",
+        "junk e-mail",
+        "junk email",
+        "junk mail",
+        "spam",
+        "bulk mail",
+    ];
+    if name.eq_ignore_ascii_case("INBOX") {
+        return true;
+    }
+    if special_use.is_some_and(|tag| IGNORED_TAGS.iter().any(|ignored| tag.eq_ignore_ascii_case(ignored))) {
+        return false;
+    }
+    let leaf = name.rsplit(['/', '.']).next().unwrap_or(name).trim();
+    !IGNORED_NAMES.iter().any(|ignored| leaf.eq_ignore_ascii_case(ignored))
+}
+
+/// Whether every folder's unread count is back at or below where it
+/// was before the pulse started. A folder missing from `baseline` had
+/// no recorded count yet, so it's treated as having had none unread.
+fn new_mail_all_read(current: &HashMap<String, u32>, baseline: &HashMap<String, u32>) -> bool {
+    current.iter().all(|(folder, &unread)| unread <= baseline.get(folder).copied().unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{counts_as_new_mail, new_mail_all_read};
+    use std::collections::HashMap;
+
+    fn counts(pairs: &[(&str, u32)]) -> HashMap<String, u32> {
+        pairs.iter().map(|(f, n)| (f.to_string(), *n)).collect()
+    }
+
+    #[test]
+    fn inbox_and_the_users_own_folders_count_as_new_mail() {
+        assert!(counts_as_new_mail("INBOX", None));
+        assert!(counts_as_new_mail("inbox", Some("\\Junk")), "Inbox always counts, whatever it's tagged");
+        assert!(counts_as_new_mail("GV Messages", None));
+        assert!(counts_as_new_mail("Receipts/2026", None));
+        // Only the last path segment is matched, so a folder that merely
+        // contains one of the ignored words still counts.
+        assert!(counts_as_new_mail("Spam reports", None));
+        assert!(counts_as_new_mail("Trash/Keep", None));
+    }
+
+    #[test]
+    fn tagged_special_folders_dont_count_as_new_mail() {
+        for tag in ["\\Junk", "\\Trash", "\\Drafts", "\\Sent", "\\All", "\\Archive", "\\Flagged", "\\Important", "\\junk"] {
+            assert!(!counts_as_new_mail("Whatever", Some(tag)), "{tag} should not count as new mail");
+        }
+    }
+
+    #[test]
+    fn untagged_trash_and_spam_folders_dont_count_as_new_mail() {
+        for name in ["Trash", "INBOX.Trash", "Bin", "Deleted Items", "Deleted Messages", "Junk", "Junk E-mail", "Spam", "[Gmail]/Spam", "INBOX.spam", "Bulk Mail"] {
+            assert!(!counts_as_new_mail(name, None), "{name} should not count as new mail");
+        }
+    }
+
+    #[test]
+    fn pulse_stays_while_new_mail_is_unread() {
+        let baseline = counts(&[("INBOX", 0)]);
+        assert!(!new_mail_all_read(&counts(&[("INBOX", 1)]), &baseline));
+    }
+
+    #[test]
+    fn pulse_clears_once_new_mail_is_read() {
+        let baseline = counts(&[("INBOX", 0), ("Junk", 3)]);
+        assert!(new_mail_all_read(&counts(&[("INBOX", 0), ("Junk", 3)]), &baseline));
+        // Old unread mail that predates the pulse doesn't hold it on.
+        let baseline = counts(&[("INBOX", 5)]);
+        assert!(new_mail_all_read(&counts(&[("INBOX", 5)]), &baseline));
+        assert!(!new_mail_all_read(&counts(&[("INBOX", 6)]), &baseline));
+    }
+
+    #[test]
+    fn a_folder_with_no_baseline_counts_as_having_had_none_unread() {
+        assert!(!new_mail_all_read(&counts(&[("New", 2)]), &HashMap::new()));
+        assert!(new_mail_all_read(&counts(&[("New", 0)]), &HashMap::new()));
+    }
+
     /// Tripwire. The GUI builds its new-mail notification with
     /// `GNotification`, which doesn't expose whether the server will
     /// interpret body markup, so the sender-controlled title and subject
