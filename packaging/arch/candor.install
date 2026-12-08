@@ -1,0 +1,17 @@
+post_install() {
+  cat <<'MSG'
+Candor syncs mail in a per-user background service. To start it now and at
+every login, run as yourself (not root):
+  systemctl --user enable --now candor-daemon.service
+If you ran Candor from ~/.local before, remove the old copies first, or
+they keep taking precedence over this package:
+  ~/.local/bin/candor-gui, ~/.local/bin/candor-daemon,
+  ~/.config/systemd/user/candor-daemon.service,
+  ~/.local/share/applications/candor.desktop
+MSG
+}
+
+post_upgrade() {
+  echo "Restart Candor's sync service to run the new version:"
+  echo "  systemctl --user restart candor-daemon.service"
+}

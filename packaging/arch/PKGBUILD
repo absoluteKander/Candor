@@ -1,0 +1,92 @@
+# Maintainer: Absolute-Candor <348579084+absoluteKander@users.noreply.github.com>
+#
+# Candor from a pinned commit of its repository. To build from a local
+# checkout instead, set CANDOR_REPO, e.g.
+#   CANDOR_REPO=git+file://$HOME/Work/candor makepkg -si
+# The package gives you the app and its background sync service; it turns
+# nothing on. Each user enables the service (see candor.install).
+
+pkgname=candor
+pkgver=0.1.0
+pkgrel=1
+_commit=d01081c5522911bc36b0ee39b8579a428127c22c
+pkgdesc="Privacy-focused native email client with a background sync daemon"
+arch=('x86_64' 'aarch64')
+url="https://github.com/absoluteKander/Candor"
+license=('PolyForm-Noncommercial-1.0.0')
+# Linked: gtk4, libadwaita, glib2 (the app); openssl, zlib, brotli, zstd (the
+# daemon's TLS and compression). Over D-Bus: a Secret Service provider keeps
+# account passwords and OAuth tokens. Run as a command: xdg-utils (xdg-open,
+# for links in mail).
+depends=('gcc-libs' 'glibc' 'glib2' 'gtk4' 'libadwaita' 'openssl' 'zlib' 'brotli' 'zstd'
+         'dbus' 'xdg-utils')
+makedepends=('rust' 'git')
+optdepends=('gnome-keyring: stores account passwords and tokens (or any other Secret Service provider)')
+# Bundled C (SQLite, aws-lc) must be plain objects: makepkg's GCC LTO would
+# hand Rust's linker bitcode it can't read.
+options=('!lto')
+install=candor.install
+source=("candor::${CANDOR_REPO:-git+https://github.com/absoluteKander/Candor.git}#commit=$_commit")
+sha256sums=('SKIP')
+
+prepare() {
+  cd candor
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd candor
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # Rust keeps source paths for panic messages; keep the builder's home and
+  # build folder out of the binaries.
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home/builder --remap-path-prefix=$srcdir=/build"
+  cargo build --frozen --release -p candor-gui -p candor-daemon
+}
+
+check() {
+  cd candor
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # The core: storage, sync, parsing, sanitizing and the security regressions.
+  cargo test --frozen --release -p candor-core
+}
+
+package() {
+  cd candor
+
+  install -Dm755 target/release/candor-gui "$pkgdir/usr/bin/candor-gui"
+  install -Dm755 target/release/candor-daemon "$pkgdir/usr/bin/candor-daemon"
+
+  install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/candor-daemon.service" <<'SERVICE'
+[Unit]
+Description=Candor background mail sync daemon
+Documentation=https://github.com/absoluteKander/Candor
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/candor-daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+SERVICE
+
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/candor.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=Candor
+GenericName=Email Client
+Comment=Privacy-focused native email client
+Exec=candor-gui
+Icon=internet-mail
+Terminal=false
+Categories=Network;Email;GTK;
+StartupWMClass=dev.candor.gui
+Keywords=email;mail;imap;gmail;outlook;
+DESKTOP
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
