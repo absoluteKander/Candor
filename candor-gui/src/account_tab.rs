@@ -1668,10 +1668,7 @@ impl AsyncFactoryComponent for AccountTab {
             Msg::UnscheduleRow { folder, uid } => self.unschedule_row(&folder, uid).await,
             Msg::SyncNow => self.sync_now().await,
             Msg::Refresh => self.reload(),
-            Msg::LoadMoreMessages => {
-                self.folder_list_limit += MESSAGE_LIST_LIMIT;
-                self.reload();
-            }
+            Msg::LoadMoreMessages => self.load_more().await,
             Msg::OpenSearch => {
                 if !self.search_open {
                     self.search_kb_origin = (self.kb_pane, self.kb_folder_index, self.kb_message_uid);
@@ -4113,6 +4110,45 @@ impl AccountTab {
             Ok((false, _)) => self.status = "No account to search.".to_string(),
             Err(e) => self.status = format!("Server search failed: {e}"),
         }
+    }
+
+    /// Shows another `MESSAGE_LIST_LIMIT` messages. When the local index
+    /// doesn't hold that many for this folder yet, asks the daemon for
+    /// older mail from the server first — the local index only ever
+    /// starts with a folder's most recent messages (`sync::RECENT_WINDOW`).
+    /// Search results page locally only: the server side of a search is
+    /// its own explicit action.
+    async fn load_more(&mut self) {
+        self.folder_list_limit += MESSAGE_LIST_LIMIT;
+        let folder = match (&self.selected_folder, self.search_open, self.viewing_snoozed) {
+            (Some(f), false, false) => f.clone(),
+            _ => return self.reload(),
+        };
+        let account_id = self.current_account_id();
+        let cached = store::open_read_only()
+            .and_then(|db| store::list_messages(&db, &account_id, &folder, self.folder_list_limit))
+            .map(|m| m.len() as u32)
+            .unwrap_or(0);
+        if cached >= self.folder_list_limit {
+            return self.reload();
+        }
+
+        self.status = "Loading older messages…".to_string();
+        let want = self.folder_list_limit - cached;
+        let result = async {
+            let conn = zbus::Connection::session().await?;
+            let proxy = DaemonProxy::new(&conn).await?;
+            proxy.fetch_older(&account_id, &folder, want).await
+        }
+        .await;
+
+        self.status = match result {
+            Ok((true, 0)) => "No older messages on the server.".to_string(),
+            Ok((true, n)) => format!("Loaded {n} older message(s)."),
+            Ok((false, _)) => "No account to load from.".to_string(),
+            Err(e) => format!("Loading older messages failed: {e}"),
+        };
+        self.reload();
     }
 
     async fn sync_now(&mut self) {

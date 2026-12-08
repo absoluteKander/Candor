@@ -186,6 +186,11 @@ pub trait Daemon {
         message_id: &str,
     ) -> zbus::Result<bool>;
 
+    /// "Load more" on the server: up to `count` messages older than the
+    /// oldest one already cached for `folder`. `(true, added)`; `0`
+    /// added means the server has nothing older.
+    fn fetch_older(&self, account_id: &str, folder: &str, count: u32) -> zbus::Result<(bool, u32)>;
+
     /// The explicit "search the server too" action. `folder` empty
     /// means every folder. `(true, found_count)`.
     fn search_server(&self, account_id: &str, folder: &str, query: &str) -> zbus::Result<(bool, u32)>;

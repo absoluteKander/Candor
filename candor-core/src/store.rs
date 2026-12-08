@@ -497,6 +497,49 @@ pub fn recent_uids(conn: &Connection, account_id: &str, folder: &str, limit: u32
     rows.collect::<rusqlite::Result<Vec<_>>>().context("reading UID rows")
 }
 
+/// Of `uids`, the ones with no row in the local index for this folder.
+pub fn uids_not_cached(
+    conn: &Connection,
+    account_id: &str,
+    folder: &str,
+    uids: &[u32],
+) -> Result<std::collections::HashSet<u32>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT 1 FROM messages WHERE account_id = ?1 AND folder = ?2 AND uid = ?3")
+        .context("preparing cached-UID lookup")?;
+    let mut missing = std::collections::HashSet::new();
+    for &uid in uids {
+        if !stmt.exists(params![account_id, folder, uid]).context("looking up cached UID")? {
+            missing.insert(uid);
+        }
+    }
+    Ok(missing)
+}
+
+/// UIDs in `folder` with a move out of it queued but not yet pushed —
+/// still in the folder server-side, already gone locally (see
+/// `queue_move`), so no sync or search may re-add them.
+pub fn pending_move_uids(conn: &Connection, account_id: &str, folder: &str) -> Result<std::collections::HashSet<u32>> {
+    let mut stmt = conn
+        .prepare("SELECT uid FROM pending_moves WHERE account_id = ?1 AND folder = ?2")
+        .context("preparing pending-move UID query")?;
+    let rows = stmt
+        .query_map(params![account_id, folder], |row| row.get::<_, u32>(0))
+        .context("querying pending-move UIDs")?;
+    rows.collect::<rusqlite::Result<_>>().context("reading pending-move UIDs")
+}
+
+/// The lowest UID held locally for this folder — the earliest-arrived
+/// message "Load more" pages back from (see `sync::fetch_older`).
+pub fn oldest_uid(conn: &Connection, account_id: &str, folder: &str) -> Result<Option<u32>> {
+    conn.query_row(
+        "SELECT MIN(uid) FROM messages WHERE account_id = ?1 AND folder = ?2",
+        params![account_id, folder],
+        |row| row.get::<_, Option<u32>>(0),
+    )
+    .context("querying oldest cached UID")
+}
+
 /// Updates just the `\Seen`/`\Flagged` state for an already-cached
 /// message — unlike `upsert_message`, this never touches subject/from/
 /// date/etc., since a flags-only `UID FETCH ... (FLAGS)` (see
@@ -1231,6 +1274,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(folder_state(&conn, ACCOUNT, "INBOX").unwrap().unwrap().last_uid, 50);
+    }
+
+    #[test]
+    fn backfill_lookups_report_missing_queued_and_oldest_uids() {
+        let conn = test_conn();
+        assert_eq!(oldest_uid(&conn, ACCOUNT, "INBOX").unwrap(), None);
+        for uid in [500, 120, 900] {
+            upsert_message(&conn, ACCOUNT, "INBOX", &msg(uid, "s", 100)).unwrap();
+        }
+        upsert_message(&conn, ACCOUNT, "Other", &msg(7, "s", 100)).unwrap();
+        upsert_message(&conn, "acct2", "INBOX", &msg(3, "s", 100)).unwrap();
+        assert_eq!(oldest_uid(&conn, ACCOUNT, "INBOX").unwrap(), Some(120), "scoped to account+folder");
+
+        let missing = uids_not_cached(&conn, ACCOUNT, "INBOX", &[3, 7, 120, 500, 501]).unwrap();
+        assert_eq!(missing, [3, 7, 501].into_iter().collect());
+
+        queue_move(&conn, ACCOUNT, "INBOX", 500, "Archive").unwrap();
+        queue_move(&conn, ACCOUNT, "Other", 7, "Archive").unwrap();
+        assert_eq!(pending_move_uids(&conn, ACCOUNT, "INBOX").unwrap(), [500].into_iter().collect());
+        assert!(uids_not_cached(&conn, ACCOUNT, "INBOX", &[500]).unwrap().contains(&500), "queue_move drops the row");
     }
 
     #[test]

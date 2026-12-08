@@ -10,6 +10,7 @@
 //! [`sync_all`] is a one-shot connect-sync-disconnect, for a manual
 //! "sync now" trigger.
 
+use std::collections::HashSet;
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -25,10 +26,20 @@ use crate::store::{self, FolderState, NewMessage};
 
 const INBOX: &str = "INBOX";
 
-/// Cap on how many historical messages a brand-new folder sync pulls in,
-/// so the first sync of a large, years-old mailbox (or a folder like
-/// Gmail's "All Mail") doesn't try to pull its entire history.
-const INITIAL_SYNC_LIMIT: u32 = 200;
+/// How many of a folder's most recent *messages* (by arrival order —
+/// IMAP sequence numbers, never UIDs) every sync makes sure are in the
+/// local index, so the first sync of a large, years-old mailbox (or a
+/// folder like Gmail's "All Mail") doesn't try to pull its entire
+/// history. Older mail comes in on demand through [`fetch_older`]
+/// ("Load more").
+///
+/// Counted in messages, not in a UID range: UIDs are only ever
+/// increasing, never dense. On Gmail every label is a folder, and a
+/// message that loses the Inbox label (archive) leaves a permanent hole
+/// in INBOX's UID space — so for someone who archives everything, the
+/// last 200 *UIDs* of INBOX can hold only a handful of messages still
+/// actually in it. That was a real bug (an inbox of hundreds showing 8).
+const RECENT_WINDOW: u32 = 200;
 
 /// How many of a folder's most-recently-cached messages get their flags
 /// re-checked on every sync (see `sync_once`'s flag-refresh pass).
@@ -714,31 +725,16 @@ fn search_server_blocking(
             .uid_fetch(&uid_set, "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])")
             .map_err(|e| anyhow::anyhow!("UID FETCH in {folder} failed: {e}"))?;
 
+        // A hit that's queued to move out of this folder (archived or
+        // deleted here, not yet pushed) must not be pulled back in —
+        // see `uids_to_fetch`.
+        let queued = store::pending_move_uids(&db, &account.id, &folder)?;
         for fetch in fetches.iter() {
-            let Some(uid) = fetch.uid else { continue };
-            let parsed = fetch.header().and_then(|h| parser.parse(h));
-            let (message_id, subject, from_name, from_address, date) = match &parsed {
-                Some(msg) => {
-                    let from = msg.from().and_then(|a| a.first());
-                    (
-                        msg.message_id().map(str::to_string),
-                        msg.subject().map(str::to_string),
-                        from.and_then(|a| a.name.as_ref()).map(|s| s.to_string()),
-                        from.and_then(|a| a.address.as_ref()).map(|s| s.to_string()),
-                        msg.date().map(|d| d.to_timestamp()),
-                    )
-                }
-                None => Default::default(),
-            };
-            let seen = fetch.flags().iter().any(|f| matches!(f, imap::types::Flag::Seen));
-            let flagged = fetch.flags().iter().any(|f| matches!(f, imap::types::Flag::Flagged));
-
-            store::upsert_message(
-                &db,
-                &account.id,
-                &folder,
-                &NewMessage { uid, message_id, subject, from_name, from_address, date, seen, flagged, size: fetch.size },
-            )?;
+            let Some(msg) = new_message_from_fetch(fetch, &parser) else { continue };
+            if queued.contains(&msg.uid) {
+                continue;
+            }
+            store::upsert_message(&db, &account.id, &folder, &msg)?;
             total += 1;
         }
     }
@@ -1041,6 +1037,187 @@ fn prune_missing_folders(account: &AccountConfig, present: &[(String, Option<Str
     Ok(())
 }
 
+/// Pulls the envelope fields the message list needs out of one
+/// `(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])` fetch. `None` only when
+/// the server returned no UID for it.
+fn new_message_from_fetch(fetch: &imap::types::Fetch, parser: &MessageParser) -> Option<NewMessage> {
+    let uid = fetch.uid?;
+    let parsed = fetch.header().and_then(|h| parser.parse(h));
+    let (message_id, subject, from_name, from_address, date) = match &parsed {
+        Some(msg) => {
+            let from = msg.from().and_then(|a| a.first());
+            (
+                msg.message_id().map(str::to_string),
+                msg.subject().map(str::to_string),
+                from.and_then(|a| a.name.as_ref()).map(|s| s.to_string()),
+                from.and_then(|a| a.address.as_ref()).map(|s| s.to_string()),
+                msg.date().map(|d| d.to_timestamp()),
+            )
+        }
+        None => Default::default(),
+    };
+    let seen = fetch.flags().iter().any(|f| matches!(f, imap::types::Flag::Seen));
+    let flagged = fetch.flags().iter().any(|f| matches!(f, imap::types::Flag::Flagged));
+    Some(NewMessage { uid, message_id, subject, from_name, from_address, date, seen, flagged, size: fetch.size })
+}
+
+/// Of the `candidates` UIDs the server says are in `folder`, the ones
+/// that still need their headers fetched: not already in the local
+/// index, and not queued to move out of this folder. The second part
+/// matters: `store::queue_move` drops the local row the moment a move
+/// is queued, before the server has it — so until `push_pending_moves`
+/// runs, the message is still in this folder server-side, and pulling
+/// it back in would make an archived/deleted message reappear.
+fn uids_to_fetch(missing_locally: &HashSet<u32>, queued_to_move: &HashSet<u32>, candidates: &[u32]) -> Vec<u32> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|uid| missing_locally.contains(uid) && !queued_to_move.contains(uid))
+        .collect()
+}
+
+/// Fetches headers for `uids` (by UID) and adds them to the local index.
+/// Returns how many were stored and the highest UID among them. Never
+/// treated as new mail — this is only ever backfill.
+fn backfill_headers(
+    session: &mut ImapSession,
+    db: &rusqlite::Connection,
+    account_id: &str,
+    folder: &str,
+    uids: &[u32],
+) -> Result<(u32, u32)> {
+    if uids.is_empty() {
+        return Ok((0, 0));
+    }
+    let uid_set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let fetches = session
+        .uid_fetch(&uid_set, "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])")
+        .map_err(|e| anyhow::anyhow!("UID FETCH (backfill) in {folder} failed: {e}"))?;
+    let parser = MessageParser::default();
+    let (mut stored, mut max_uid) = (0u32, 0u32);
+    for fetch in fetches.iter() {
+        let Some(msg) = new_message_from_fetch(fetch, &parser) else { continue };
+        max_uid = max_uid.max(msg.uid);
+        store::upsert_message(db, account_id, folder, &msg)?;
+        stored += 1;
+    }
+    Ok((stored, max_uid))
+}
+
+/// Looks up the UIDs of the messages at sequence numbers `lo..=hi` in
+/// the currently selected folder. Cheap: `(UID)` only, no headers.
+fn uids_at_sequence(session: &mut ImapSession, lo: u32, hi: u32) -> Result<Vec<u32>> {
+    let fetches = session
+        .fetch(format!("{lo}:{hi}"), "(UID)")
+        .map_err(|e| anyhow::anyhow!("FETCH (UID) failed: {e}"))?;
+    Ok(fetches.iter().filter_map(|f| f.uid).collect())
+}
+
+/// Makes sure the `RECENT_WINDOW` most recently arrived messages in the
+/// selected folder (`exists` is its message count from SELECT) are all
+/// in the local index, fetching headers for any that aren't. Runs on
+/// every sync, so it also repairs a folder an earlier version of this
+/// code under-synced, with no migration step. Costs one `(UID)` fetch
+/// of at most `RECENT_WINDOW` sequence numbers when nothing is missing.
+fn fill_recent_window(
+    session: &mut ImapSession,
+    db: &rusqlite::Connection,
+    account_id: &str,
+    folder: &str,
+    exists: u32,
+) -> Result<(u32, u32)> {
+    let Some((lo, hi)) = recent_window(exists) else { return Ok((0, 0)) };
+    let window = uids_at_sequence(session, lo, hi)?;
+    let missing = store::uids_not_cached(db, account_id, folder, &window)?;
+    let queued = store::pending_move_uids(db, account_id, folder)?;
+    let to_fetch = uids_to_fetch(&missing, &queued, &window);
+    backfill_headers(session, db, account_id, folder, &to_fetch)
+}
+
+/// The sequence-number range (inclusive) of the `RECENT_WINDOW` most
+/// recently arrived messages in a folder holding `exists` messages.
+/// Sequence numbers are always dense (1..=exists), unlike UIDs, which is
+/// the whole point — see `RECENT_WINDOW`.
+fn recent_window(exists: u32) -> Option<(u32, u32)> {
+    (exists >= 1).then(|| (exists.saturating_sub(RECENT_WINDOW - 1).max(1), exists))
+}
+
+/// The next older sequence-number range to page through, given the
+/// sequence number just below what's already been looked at (`cursor`,
+/// inclusive) and how many to take: `None` once nothing older is left.
+fn older_page(cursor: u32, batch: u32) -> Option<(u32, u32)> {
+    (cursor >= 1 && batch >= 1).then(|| (cursor.saturating_sub(batch - 1).max(1), cursor))
+}
+
+/// "Load more", server side: adds up to `count` messages older than the
+/// oldest one already in the local index for `folder`. Returns how many
+/// were added; `0` means the server has nothing older.
+pub async fn fetch_older(
+    account: AccountConfig,
+    password: Zeroizing<String>,
+    folder: String,
+    count: u32,
+) -> Result<u32> {
+    tokio::task::spawn_blocking(move || {
+        let mut session = connect_and_login(&account, &password)?;
+        let added = fetch_older_blocking(&mut session, &account, &folder, count);
+        let _ = session.logout();
+        added
+    })
+    .await
+    .context("fetch-older task panicked")?
+}
+
+fn fetch_older_blocking(session: &mut ImapSession, account: &AccountConfig, folder: &str, count: u32) -> Result<u32> {
+    let mailbox = session
+        .select(folder)
+        .map_err(|e| anyhow::anyhow!("selecting {folder} failed: {e}"))?;
+    let db = store::open()?;
+
+    // Only page against UIDs from this same UIDVALIDITY epoch; if it
+    // changed, the next regular sync resets the folder and refills the
+    // recent window, which is the right first step anyway.
+    let prior = store::folder_state(&db, &account.id, folder)?.unwrap_or_default();
+    if !uid_validity_unchanged(prior.uid_validity, mailbox.uid_validity) {
+        return Ok(0);
+    }
+
+    let Some(oldest) = store::oldest_uid(&db, &account.id, folder)? else {
+        return Ok(fill_recent_window(session, &db, &account.id, folder, mailbox.exists)?.0);
+    };
+
+    // Sequence number of the oldest message held locally: one cheap
+    // `UID FETCH` normally; if that message has since left the folder,
+    // count what's below it instead (the sequence number of the newest
+    // message under `oldest` is exactly how many there are).
+    let fetched = session
+        .uid_fetch(oldest.to_string(), "(UID)")
+        .map_err(|e| anyhow::anyhow!("UID FETCH (position) in {folder} failed: {e}"))?;
+    let mut cursor = match fetched.iter().find(|f| f.uid == Some(oldest)) {
+        Some(f) => f.message.saturating_sub(1),
+        None if oldest <= 1 => 0,
+        None => session
+            .uid_search(format!("UID 1:{}", oldest - 1))
+            .map_err(|e| anyhow::anyhow!("UID SEARCH (position) in {folder} failed: {e}"))?
+            .len() as u32,
+    };
+
+    let queued = store::pending_move_uids(&db, &account.id, folder)?;
+    let mut added = 0u32;
+    // Messages a server search already pulled in can sit below `oldest`'s
+    // neighbours, so a page can come back partly cached — keep paging
+    // until `count` genuinely new rows are in, or the folder runs out.
+    while added < count {
+        let Some((lo, hi)) = older_page(cursor, count - added) else { break };
+        let page = uids_at_sequence(session, lo, hi)?;
+        let missing = store::uids_not_cached(&db, &account.id, folder, &page)?;
+        let to_fetch = uids_to_fetch(&missing, &queued, &page);
+        added += backfill_headers(session, &db, &account.id, folder, &to_fetch)?.0;
+        cursor = lo - 1;
+    }
+    Ok(added)
+}
+
 fn sync_once(
     session: &mut ImapSession,
     account: &AccountConfig,
@@ -1072,24 +1249,18 @@ fn sync_once(
         resynced = true;
     }
 
-    // A folder's first-ever sync (new account, or just reset above by a
-    // UIDVALIDITY change) can pull in up to `INITIAL_SYNC_LIMIT` "new"
-    // messages at once — backfill, not mail that just arrived, so none
-    // of it belongs in `new_unseen`. Without this, adding an account
-    // would fire a notification for (or about) every unread message
-    // already sitting in the mailbox.
+    // A folder's first-ever sync: a new account, or just reset above by
+    // a UIDVALIDITY change.
     let is_initial_sync = last_uid == 0;
-
-    let range_start = if last_uid == 0 {
-        uid_next.saturating_sub(INITIAL_SYNC_LIMIT).max(1)
-    } else {
-        last_uid + 1
-    };
 
     let mut new_or_updated = 0;
     let mut new_unseen = Vec::new();
 
-    if range_start < uid_next {
+    // Genuinely new arrivals: everything past the highest UID already
+    // seen. On a first sync there's nothing to be "past" — the recent-
+    // window fill below does that job, by message count.
+    let range_start = last_uid + 1;
+    if !is_initial_sync && range_start < uid_next {
         let range_end = uid_next.saturating_sub(1).max(range_start);
         let uid_set = format!("{range_start}:{range_end}");
 
@@ -1100,61 +1271,37 @@ fn sync_once(
         let parser = MessageParser::default();
 
         for fetch in fetches.iter() {
-            let Some(uid) = fetch.uid else { continue };
+            let Some(msg) = new_message_from_fetch(fetch, &parser) else { continue };
 
-            let parsed = fetch.header().and_then(|h| parser.parse(h));
-
-            let (message_id, subject, from_name, from_address, date) = match &parsed {
-                Some(msg) => {
-                    let from = msg.from().and_then(|a| a.first());
-                    (
-                        msg.message_id().map(str::to_string),
-                        msg.subject().map(str::to_string),
-                        from.and_then(|a| a.name.as_ref()).map(|s| s.to_string()),
-                        from.and_then(|a| a.address.as_ref()).map(|s| s.to_string()),
-                        msg.date().map(|d| d.to_timestamp()),
-                    )
-                }
-                None => Default::default(),
-            };
-
-            let seen = fetch
-                .flags()
-                .iter()
-                .any(|f| matches!(f, imap::types::Flag::Seen));
-            let flagged = fetch
-                .flags()
-                .iter()
-                .any(|f| matches!(f, imap::types::Flag::Flagged));
-
-            if !is_initial_sync && !seen {
+            if !msg.seen {
                 new_unseen.push(NewMailSummary {
-                    subject: subject.clone(),
-                    from_name: from_name.clone(),
-                    from_address: from_address.clone(),
+                    subject: msg.subject.clone(),
+                    from_name: msg.from_name.clone(),
+                    from_address: msg.from_address.clone(),
                 });
             }
 
-            store::upsert_message(
-                &db,
-                &account.id,
-                folder,
-                &NewMessage {
-                    uid,
-                    message_id,
-                    subject,
-                    from_name,
-                    from_address,
-                    date,
-                    seen,
-                    flagged,
-                    size: fetch.size,
-                },
-            )?;
+            store::upsert_message(&db, &account.id, folder, &msg)?;
 
-            last_uid = last_uid.max(uid);
+            last_uid = last_uid.max(msg.uid);
             new_or_updated += 1;
         }
+    }
+
+    // Backfill, never new mail (so never in `new_unseen`): on a first
+    // sync this is the whole initial load — without that rule, adding
+    // an account would fire a notification for every unread message
+    // already sitting in the mailbox. After that it only fetches
+    // anything the window is somehow missing.
+    let (filled, filled_max_uid) = fill_recent_window(session, &db, &account.id, folder, mailbox.exists)?;
+    new_or_updated += filled as usize;
+    last_uid = last_uid.max(filled_max_uid);
+    if is_initial_sync {
+        // Everything below UIDNEXT existed at SELECT time and was either
+        // just backfilled or is older than the window; mail arriving
+        // after SELECT gets a UID >= UIDNEXT, so the next incremental
+        // pass still sees it as new.
+        last_uid = last_uid.max(uid_next.saturating_sub(1));
     }
 
     // The loop above only ever looks at UIDs it's never seen before, so
@@ -1620,6 +1767,38 @@ mod backoff_tests {
 #[cfg(test)]
 mod uid_validity_tests {
     use super::*;
+
+        /// The bug this guards: the window used to be "the last 200 UIDs",
+    /// which on a Gmail INBOX full of archive holes held only 8 messages.
+    /// It has to be counted in messages (sequence numbers) instead.
+    #[test]
+    fn the_recent_window_counts_messages_not_uids() {
+        assert_eq!(recent_window(0), None, "an empty folder has nothing to fetch");
+        assert_eq!(recent_window(8), Some((1, 8)), "a small folder is fetched whole");
+        assert_eq!(recent_window(RECENT_WINDOW), Some((1, RECENT_WINDOW)));
+        let (lo, hi) = recent_window(61_000).unwrap();
+        assert_eq!(hi, 61_000, "always ends at the newest message");
+        assert_eq!(hi - lo + 1, RECENT_WINDOW, "exactly RECENT_WINDOW messages, however sparse the UIDs");
+    }
+
+    #[test]
+    fn older_pages_walk_down_to_the_first_message_and_stop() {
+        assert_eq!(older_page(0, 100), None, "nothing older than sequence 1");
+        assert_eq!(older_page(300, 100), Some((201, 300)));
+        assert_eq!(older_page(42, 100), Some((1, 42)), "a short last page, never below 1");
+        assert_eq!(older_page(1, 1), Some((1, 1)));
+        assert_eq!(older_page(5, 0), None, "a zero batch can't loop forever");
+    }
+
+    /// A message archived/deleted in Candor leaves the local index at
+    /// once but stays in the folder server-side until the move is
+    /// pushed. Backfill must not bring it back.
+    #[test]
+    fn backfill_skips_cached_and_queued_to_move_uids() {
+        let missing: HashSet<u32> = [10, 11, 12].into_iter().collect();
+        let queued: HashSet<u32> = [11].into_iter().collect();
+        assert_eq!(uids_to_fetch(&missing, &queued, &[9, 10, 11, 12]), vec![10, 12]);
+    }
 
     #[test]
     fn remembered_uids_are_trusted_only_while_uidvalidity_is_unchanged() {

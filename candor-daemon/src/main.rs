@@ -555,6 +555,25 @@ impl DaemonService {
         Ok((true, report.new_or_updated as u32))
     }
 
+    /// "Load more" on the server: adds up to `count` messages older than
+    /// the oldest one already in the local index for `folder` (see
+    /// `sync::fetch_older`). `(true, added)`; `added == 0` means the
+    /// server has nothing older.
+    async fn fetch_older(&self, account_id: String, folder: String, count: u32) -> zbus::fdo::Result<(bool, u32)> {
+        let acc = resolve_account(&account_id)?;
+        let password = oauth::resolve_credential_async(&acc)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(format!("{e:#}")))?;
+
+        // One click never turns into an unbounded download.
+        let count = count.clamp(1, 500);
+        let added = sync::fetch_older(acc, password, folder, count)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(format!("{e:#}")))?;
+
+        Ok((true, added))
+    }
+
     /// Fetches (and caches) a message's extracted display content —
     /// see `body::CachedMessage`'s doc comment: never the raw MIME
     /// bytes, specifically never attachment content, even though
